@@ -50,6 +50,15 @@ CANVAS_EDGE_EPSILON_PX = 1e-6
 # it into the previous pixel.
 SPACING_RATIO_RTOL = 1e-6
 EXACT_STEP_MAX_DENOMINATOR = 64
+# A second tier, tried after the first: a ratio within this relative distance of a
+# fraction with a denominator up to ``FLOAT_NOISE_STEP_MAX_DENOMINATOR`` -- 453/112, a
+# label-map grid step computed through the slide spacing, say -- is that fraction too.
+# Sampled as a float, an output pixel whose corner is exactly on a native pixel boundary
+# falls on either side of it depending on where the window starts. The tolerance admits
+# float noise only: almost any ratio is within ``SPACING_RATIO_RTOL`` of some fraction
+# with a denominator that large.
+FLOAT_NOISE_RATIO_RTOL = 1e-12
+FLOAT_NOISE_STEP_MAX_DENOMINATOR = 4096
 # Readers that decode every source to 8-bit RGB for display. They return a TIFF's
 # stored values only when those already are 8-bit unsigned min-is-black or RGB samples.
 DISPLAY_DECODING_BACKENDS = frozenset({"asap", "cucim", "openslide", "vips"})
@@ -375,7 +384,12 @@ class AlignedMask:
 
         A spacing ratio within ``SPACING_RATIO_RTOL`` of a simple fraction -- 1 when the
         target spacing is the reference spacing up to float noise, 2 or 1/2 -- is taken
-        as that fraction and sampled in exact arithmetic.
+        as that fraction and sampled in exact arithmetic. Failing that, so is a ratio
+        within ``FLOAT_NOISE_RATIO_RTOL``, float noise only, of a fraction with a
+        denominator up to ``FLOAT_NOISE_STEP_MAX_DENOMINATOR``, such as a 453/112 label-map
+        grid step: an output pixel whose top-left corner lies on a level pixel boundary
+        then takes the same label from every window start that is a whole reference
+        pixel. Any other ratio is sampled in float arithmetic.
         """
         reader = self.mask._require_reader()
         target_width, target_height = _target_dimensions(target_dimensions)
@@ -502,10 +516,19 @@ def _validated_spacing(target_spacing_um: float) -> float:
 
 
 def _region_step(step: float) -> Fraction | float:
-    """``step`` as the simple fraction it equals up to float noise, else unchanged."""
-    exact = Fraction(step).limit_denominator(EXACT_STEP_MAX_DENOMINATOR)
-    if exact > 0 and abs(step - exact) <= SPACING_RATIO_RTOL * step:
-        return exact
+    """``step`` as the fraction it equals up to spacing or float noise, else unchanged.
+
+    The tiers apply in order: a denominator up to ``EXACT_STEP_MAX_DENOMINATOR`` within
+    ``SPACING_RATIO_RTOL``, then one up to ``FLOAT_NOISE_STEP_MAX_DENOMINATOR`` within
+    ``FLOAT_NOISE_RATIO_RTOL``.
+    """
+    for max_denominator, rtol in (
+        (EXACT_STEP_MAX_DENOMINATOR, SPACING_RATIO_RTOL),
+        (FLOAT_NOISE_STEP_MAX_DENOMINATOR, FLOAT_NOISE_RATIO_RTOL),
+    ):
+        exact = Fraction(step).limit_denominator(max_denominator)
+        if exact > 0 and abs(step - exact) <= rtol * step:
+            return exact
     return step
 
 
