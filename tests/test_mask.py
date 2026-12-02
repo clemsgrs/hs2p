@@ -4,11 +4,21 @@
 sources so every case runs without a native backend.
 """
 
+import math
+from fractions import Fraction
+
 import numpy as np
 import pytest
 
 import hs2p.mask as mask_mod
-from hs2p.mask import AnnotationLabels, Mask, MaskRead, TissueLabels
+from hs2p.mask import (
+    AnnotationLabels,
+    Mask,
+    MaskRead,
+    TissueLabels,
+    _level_span,
+    _region_step,
+)
 
 TISSUE = TissueLabels(background=0, tissue=1)
 
@@ -601,6 +611,97 @@ def test_region_read_maps_a_location_on_a_level_pixel_boundary_exactly(monkeypat
 
     np.testing.assert_array_equal(read.labels, np.array([[7]], dtype=np.uint8))
     assert reader.windows == [((7, 0), 0, (1, 1))]
+
+
+# soma reads masks on a label map's grid, ``step_lv0 / stride_px`` reference px apart:
+# 453/112 or 225/112, computed through the slide spacing. At 0.4942 um the ratio is the
+# float nearest the fraction; at 0.8 um it is one float further off.
+_SOMA_GRID_RATIOS = pytest.mark.parametrize(
+    ("numerator", "slide_spacing_um"),
+    [(453, 0.4942), (225, 0.4942), (453, 0.8), (225, 0.8)],
+    ids=["453/112", "225/112", "453/112-noisier", "225/112-noisier"],
+)
+
+
+def _soma_grid_ratio(numerator, slide_spacing_um):
+    """``numerator / 112`` as soma computes it: a target spacing over the slide's."""
+    return (numerator * slide_spacing_um / 112) / slide_spacing_um
+
+
+@_SOMA_GRID_RATIOS
+def test_region_step_is_exact_for_a_large_denominator_fraction_up_to_float_noise(
+    numerator, slide_spacing_um
+):
+    step = _region_step(_soma_grid_ratio(numerator, slide_spacing_um))
+
+    assert isinstance(step, Fraction)
+    assert step == Fraction(numerator, 112)
+
+
+@_SOMA_GRID_RATIOS
+def test_level_span_samples_a_pixel_on_a_native_boundary_the_same_from_any_start(
+    numerator, slide_spacing_um
+):
+    # Output pixel 112 of a span from reference x = 0 has its top-left corner at
+    # 112 * numerator / 112 = numerator exactly: native pixel ``numerator`` on a level as
+    # large as the reference, whichever whole reference pixel the span starts from.
+    step = _region_step(_soma_grid_ratio(numerator, slide_spacing_um))
+    size = 200_000
+
+    from_zero = _level_span(
+        start=0, count=113, step=step, reference_size=size, level_size=size
+    )
+    from_corner = _level_span(
+        start=numerator, count=1, step=step, reference_size=size, level_size=size
+    )
+
+    assert from_zero[0] + from_zero[2][112] == numerator
+    assert from_corner[0] + from_corner[2][0] == numerator
+
+
+@pytest.mark.parametrize(
+    "ratio",
+    [
+        # 1e-10 off 453/112: more than float noise, far less than a spacing difference
+        453 / 112 * (1 + 1e-10),
+        # 4.4e-8 and 3.0e-4 relative off 4756/3363 and 41/29, its nearest fractions per tier
+        math.sqrt(2),
+    ],
+    ids=["a-hair-off-453/112", "sqrt-2"],
+)
+def test_region_step_keeps_a_ratio_off_every_fraction_tier_as_a_float(ratio):
+    step = _region_step(ratio)
+
+    assert isinstance(step, float)
+    assert step == ratio
+
+
+def test_region_read_at_a_large_denominator_ratio_is_the_crop_of_a_larger_read(
+    monkeypatch,
+):
+    # A 512x512 mask as fine as its 0.4942 um reference, read at 453/112 reference px per
+    # output px. Mask pixel (row, col) holds (row % 16) * 16 + col % 16, so neighbors
+    # differ on both axes.
+    coords = np.arange(512) % 16
+    native = (coords[:, None] * 16 + coords[None, :]).astype(np.uint8)
+    reader = _WindowFakeReader([native])
+    mask = _open_fake_mask(monkeypatch, reader, labels=_numbered_labels(256))
+    aligned = mask.align_to(reference_spacing_um=0.4942, reference_dimensions=(512, 512))
+    target_spacing_um = 453 * 0.4942 / 112
+
+    larger = aligned.read_region(
+        location=(0, 0), target_spacing_um=target_spacing_um, target_dimensions=(120, 120)
+    )
+    region = aligned.read_region(
+        location=(453, 453), target_spacing_um=target_spacing_um, target_dimensions=(8, 8)
+    )
+
+    # output pixel j of the region has its corner at 453 + j * 453 / 112 = 453 + 4j +
+    # 5j / 112: native pixel 453 + 4j for j < 8
+    np.testing.assert_array_equal(region.labels, native[453:485:4, 453:485:4])
+    # output pixel 112 of the larger read has its corner at 112 * 453 / 112 = 453, the
+    # region's first pixel: the same label from both window starts
+    np.testing.assert_array_equal(larger.labels[112:120, 112:120], region.labels)
 
 
 @pytest.mark.parametrize(

@@ -257,6 +257,9 @@ whose `target_spacing_um / reference_spacing_um` ratio is a simple fraction (1, 
 ...) up to float noise (`SPACING_RATIO_RTOL`, 1e-6 relative) is sampled at that exact
 fraction: a target spacing that differs from the reference spacing only by float32
 rounding, as when a TIFF tag and decimal metadata disagree, still returns the native crop.
+So is a ratio within float noise alone (`FLOAT_NOISE_RATIO_RTOL`, 1e-12 relative) of a
+fraction with a denominator up to 4096, such as a 453/112 label-map grid step: a pixel on
+a native pixel boundary then gets the same label from every window start.
 
 **Failures** are `ValueError` for invalid semantics, geometry, labels or requests and
 `RuntimeError` for backend open and decode errors; messages start with `Mask open failed`,
