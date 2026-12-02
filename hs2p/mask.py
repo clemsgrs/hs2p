@@ -314,7 +314,12 @@ class AlignedMask:
 
         Reads the coarsest mask level not meaningfully coarser than the target (level 0
         when none is fine enough), validates the native decode, then nearest-neighbor
-        resizes it to the exact requested dimensions.
+        samples it to the exact requested dimensions with the rule of
+        :meth:`read_region`: on each axis, output pixel ``i`` takes the level pixel
+        holding its top-left corner, ``i * reference_size / target_size`` reference px
+        from the origin. That is level pixel ``floor(i * level_size / target_size)``, in
+        exact integer arithmetic. ``target_spacing_um`` selects the level only; the
+        sampling grid comes from ``target_dimensions``.
         """
         reader = self.mask._require_reader()
         target_width, target_height = _target_dimensions(target_dimensions)
@@ -323,9 +328,23 @@ class AlignedMask:
             reader, level=selection.level, target_spacing_um=target_spacing_um
         )
         if labels.shape != (target_height, target_width):
-            labels = cv2.resize(
-                labels, (target_width, target_height), interpolation=cv2.INTER_NEAREST
+            level_height, level_width = labels.shape
+            reference_width, reference_height = self.reference_dimensions
+            _, _, columns = _level_span(
+                start=0,
+                count=target_width,
+                step=Fraction(reference_width, target_width),
+                reference_size=reference_width,
+                level_size=level_width,
             )
+            _, _, rows = _level_span(
+                start=0,
+                count=target_height,
+                step=Fraction(reference_height, target_height),
+                reference_size=reference_height,
+                level_size=level_height,
+            )
+            labels = labels[np.ix_(rows, columns)]
         return _mask_read(labels, selection)
 
     def dimensions_within_canvas(
@@ -379,8 +398,7 @@ class AlignedMask:
         pixels: ``floor`` of its start, ``ceil`` of its end, capped at the level size.
         Only that window is decoded and validated. Output pixel ``i`` then takes the
         label of the level pixel holding its top-left corner, ``location + i *
-        target_spacing_um / reference_spacing_um`` -- the nearest-neighbor rule of
-        :meth:`read_full`, so a region equals the matching crop of a full read.
+        target_spacing_um / reference_spacing_um``.
 
         A spacing ratio within ``SPACING_RATIO_RTOL`` of a simple fraction -- 1 when the
         target spacing is the reference spacing up to float noise, 2 or 1/2 -- is taken
@@ -390,6 +408,16 @@ class AlignedMask:
         grid step: an output pixel whose top-left corner lies on a level pixel boundary
         then takes the same label from every window start that is a whole reference
         pixel. Any other ratio is sampled in float arithmetic.
+
+        :meth:`read_full` samples with the same rule, but on a grid of ``reference_size
+        / target_size`` reference px per output px from the origin, per axis; it uses
+        ``target_spacing_um`` only to select the level. So a region equals the crop
+        ``full.labels[j:j + height, i:i + width]`` of a full read at the same
+        ``target_spacing_um`` when the ratio is taken as a fraction, the full read's
+        ``target_dimensions`` times that fraction are exactly the reference dimensions,
+        and ``location`` is ``(i, j)`` times it. A ratio sampled in float arithmetic
+        has no such guarantee: rounding can put a top-left corner on the other side of
+        a level pixel boundary than the full read does.
         """
         reader = self.mask._require_reader()
         target_width, target_height = _target_dimensions(target_dimensions)
@@ -554,13 +582,15 @@ def _level_span(
     reference_size: int,
     level_size: int,
 ) -> tuple[int, int, np.ndarray]:
-    """One axis of a regional read, as ``(window start, window size, sampled pixels)``.
+    """One axis of a mask read, as ``(window start, window size, sampled pixels)``.
 
-    ``count`` output pixels, ``step`` reference pixels apart from ``start``, land on a
-    ``level_size`` px level of a ``reference_size`` px reference. The window rounds that
-    extent outward, capped at the level; ``sampled`` indexes it once per output pixel.
-    A ``Fraction`` step maps through integer arithmetic, so a sample on a native pixel
-    boundary stays on it.
+    The one sampling rule of both :meth:`AlignedMask.read_region` and
+    :meth:`AlignedMask.read_full`: ``count`` output pixels, ``step`` reference pixels
+    apart from ``start``, land on a ``level_size`` px level of a ``reference_size`` px
+    reference, and each takes the level pixel holding its top-left corner. The window
+    rounds that extent outward, capped at the level; ``sampled`` indexes it once per
+    output pixel. A ``Fraction`` step maps through integer arithmetic, so a sample on a
+    native pixel boundary stays on it.
     """
     first = start * level_size // reference_size
     if isinstance(step, Fraction):

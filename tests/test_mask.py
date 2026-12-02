@@ -705,6 +705,49 @@ def test_region_read_at_a_large_denominator_ratio_is_the_crop_of_a_larger_read(
 
 
 @pytest.mark.parametrize(
+    ("numerator", "denominator", "multiple"),
+    [(17, 3, 8), (453, 112, 2)],
+    ids=["17/3", "453/112"],
+)
+def test_region_read_is_the_crop_of_a_full_read_on_the_same_grid(
+    monkeypatch, numerator, denominator, multiple
+):
+    # A mask as fine as its 0.4942 um reference, ``multiple * numerator`` px a side, read
+    # at ``numerator / denominator`` reference px per output px: a full read of
+    # ``multiple * denominator`` px a side covers the canvas on exactly that grid. Mask
+    # pixel (row, col) holds (row % 16) * 16 + col % 16, so neighbors differ on both axes.
+    size = multiple * numerator
+    coords = (np.arange(size) % 16).astype(np.uint8)
+    native = coords[:, None] * 16 + coords[None, :]
+    reader = _WindowFakeReader([native])
+    mask = _open_fake_mask(monkeypatch, reader, labels=_numbered_labels(256))
+    aligned = mask.align_to(reference_spacing_um=0.4942, reference_dimensions=(size, size))
+    target_spacing_um = numerator * 0.4942 / denominator
+    full_size = multiple * denominator
+
+    full = aligned.read_full(
+        target_spacing_um=target_spacing_um, target_dimensions=(full_size, full_size)
+    )
+    # full-read pixel ``denominator`` has its corner at reference px ``numerator``
+    region = aligned.read_region(
+        location=(numerator, numerator),
+        target_spacing_um=target_spacing_um,
+        target_dimensions=(full_size - denominator, full_size - denominator),
+    )
+
+    # full-read pixel ``k * denominator`` has its corner exactly on native pixel
+    # ``k * numerator``, a native pixel boundary, and takes that pixel
+    on_boundary = np.arange(multiple)
+    np.testing.assert_array_equal(
+        full.labels[np.ix_(on_boundary * denominator, on_boundary * denominator)],
+        native[np.ix_(on_boundary * numerator, on_boundary * numerator)],
+    )
+    np.testing.assert_array_equal(
+        region.labels, full.labels[denominator:, denominator:]
+    )
+
+
+@pytest.mark.parametrize(
     ("location", "target_dimensions", "expected"),
     [
         # 4.0 um target pixels are 16 reference px on a 128x64 canvas
