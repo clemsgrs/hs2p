@@ -261,6 +261,20 @@ So is a ratio within float noise alone (`FLOAT_NOISE_RATIO_RTOL`, 1e-12 relative
 fraction with a denominator up to 4096, such as a 453/112 label-map grid step: a pixel on
 a native pixel boundary then gets the same label from every window start.
 
+**Regions and full reads.** Both reads sample by one rule: an output pixel takes the label
+of the mask-level pixel holding its top-left corner. `read_region` places the corners
+`target_spacing_um / reference_spacing_um` slide pixels apart from `location`. `read_full`
+places them `reference_dimensions / target_dimensions` slide pixels apart from `(0, 0)` on
+each axis, in exact integer arithmetic, and uses `target_spacing_um` only to select the
+level. A region therefore equals the crop `full.labels[j:j + height, i:i + width]` of a
+`read_full` at the same `target_spacing_um` when the spacing ratio is taken as a fraction
+(above), the full read's `target_dimensions` times that fraction are exactly the slide
+dimensions, and `location` is `(i, j)` times it. For example, at a ratio of 17/3 on a
+136 px wide slide, a full read 24 px wide and a region from `x = 51` sample the same
+pixels: `51 = 9 * 17 / 3`, so the region is the full read from column 9. A ratio sampled
+as a float has no such guarantee: rounding can put a corner on the other side of a mask
+pixel boundary than the full read does.
+
 **Failures** are `ValueError` for invalid semantics, geometry, labels or requests and
 `RuntimeError` for backend open and decode errors; messages start with `Mask open failed`,
 `Mask alignment failed`, `Mask decode failed`, `Mask read produced invalid labels`,
