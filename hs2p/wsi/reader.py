@@ -20,8 +20,9 @@ from hs2p.wsi.backends import (
     supports_tifffile_path,
     supports_vips_path,
 )
+from hs2p.wsi.backends.cucim import CuCIMClearedWindowError
 from hs2p.wsi.geometry import LevelSelection, select_level, select_level_for_downsample
-from hs2p.wsi.tiff_header import find_lossy_tiff_directory
+from hs2p.wsi.tiff_header import read_tiff_sample_formats
 
 AUTO_BACKEND = "auto"
 AUTO_BACKEND_ORDER = ("cucim", "vips", "openslide", "asap")
@@ -168,7 +169,7 @@ def _supports_all_paths(path: str | Path) -> bool:
     return True
 
 
-# ``tifffile`` is explicit-only: it is not part of ``AUTO_BACKEND_ORDER`` because it
+# ``tifffile`` is only selected automatically for masks. It is not part of the slide chain because it
 # returns stored samples unchanged, which is what a label mask needs and what an RGB
 # slide read path does not expect from ``auto``.
 _BACKENDS: dict[str, _BackendSpec] = {
@@ -300,6 +301,10 @@ def _probe_backend(
     try:
         for reader in readers:
             _decode_probe_regions(reader)
+    except CuCIMClearedWindowError:
+        # A damaged stored tile can be silently replaced by background by another
+        # reader. Do not treat this failure as an unsupported codec.
+        raise
     except Exception:
         return _ProbeOutcome.CANNOT_DECODE
     finally:
@@ -315,6 +320,30 @@ def _close_all(readers: list[SlideReader]) -> None:
             pass
 
 
+def _resolve_sparse_mask_backend(path: Path, directory: int) -> BackendSelection:
+    # cuCIM's grayscale decoder can clear a whole window when one tile is unwritten.
+    # Only probe readers that preserve neighbouring labels and report decode errors.
+    candidates = (LOSSLESS_LABEL_BACKEND, "openslide")
+    reason = f"sparse mask TIFF directory {directory} has unwritten tiles or strips"
+    for index, backend in enumerate(candidates):
+        outcome = _probe_backend(
+            source_path=str(path),
+            companion_path=None,
+            backend=backend,
+            require_spacing=False,
+        )
+        if outcome is _ProbeOutcome.USABLE:
+            return BackendSelection(
+                backend=backend,
+                reason=f"{reason}; selected {backend}",
+                tried=candidates[: index + 1],
+            )
+        reason += f"; {backend} {outcome.value}"
+    raise RuntimeError(
+        f"Unable to read {path}: {reason}. Check the mask or install 'hs2p[tifffile]'."
+    )
+
+
 def resolve_mask_backend(requested_backend: str, *, mask_path: Path) -> BackendSelection:
     """Resolve the reader for a source mask from the mask path alone.
 
@@ -322,7 +351,8 @@ def resolve_mask_backend(requested_backend: str, *, mask_path: Path) -> BackendS
     reduced pyramid levels included: a directory whose samples a display reader would
     rescale, convert, invert or expand (anything but 8-bit unsigned min-is-black or RGB)
     selects ``tifffile``, the lossless label reader, and records which directory and why.
-    Every other file goes through the same format-aware chain as a slide
+    Sparse single-channel TIFFs also need a reader that preserves stored labels next
+    to unwritten tiles or strips. Other files use the same format-aware chain as a slide
     (:func:`resolve_backend`), without requiring spacing metadata: a mask's spacing comes
     from its dimensions relative to the slide, so an untagged TIFF is a valid mask.
     """
@@ -333,7 +363,8 @@ def resolve_mask_backend(requested_backend: str, *, mask_path: Path) -> BackendS
             reason=None,
             tried=(requested_backend,),
         )
-    lossy = find_lossy_tiff_directory(mask_path)
+    formats = read_tiff_sample_formats(mask_path) or ()
+    lossy = next((f for f in formats if not f.is_lossless_for_display_readers), None)
     if lossy is not None:
         return BackendSelection(
             backend=LOSSLESS_LABEL_BACKEND,
@@ -343,6 +374,9 @@ def resolve_mask_backend(requested_backend: str, *, mask_path: Path) -> BackendS
             ),
             tried=(LOSSLESS_LABEL_BACKEND,),
         )
+    for directory in formats:
+        if directory.has_unwritten_segments:
+            return _resolve_sparse_mask_backend(mask_path, directory.directory)
     return resolve_backend(requested_backend, wsi_path=mask_path, require_spacing=False)
 
 

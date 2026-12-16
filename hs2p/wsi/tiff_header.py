@@ -17,9 +17,13 @@ from pathlib import Path
 _CLASSIC_MAGIC = 42
 _BIGTIFF_MAGIC = 43
 
+_TAG_IMAGE_WIDTH = 256
+_TAG_IMAGE_LENGTH = 257
+_TAG_BITS_PER_SAMPLE = 258
 _TAG_PHOTOMETRIC = 262
 _TAG_SAMPLES_PER_PIXEL = 277
-_TAG_BITS_PER_SAMPLE = 258
+_TAG_STRIP_BYTE_COUNTS = 279
+_TAG_TILE_BYTE_COUNTS = 325
 _TAG_SUB_IFDS = 330
 _TAG_SAMPLE_FORMAT = 339
 
@@ -65,6 +69,8 @@ class TiffSampleFormat:
     sample_format: int
     samples_per_pixel: int
     photometric: int
+    dimensions: tuple[int, int] = (0, 0)
+    has_unwritten_segments: bool = False
 
     @property
     def is_lossless_for_display_readers(self) -> bool:
@@ -109,9 +115,9 @@ def read_tiff_sample_formats(path: str | Path) -> tuple[TiffSampleFormat, ...] |
     """Return the sample format of every image directory in ``path``.
 
     Walks the main directory chain and each directory's SubIFDs, so every level of a
-    chained or SubIFD pyramid is included, in file order. Reads only the header and the
-    directory entries. Returns ``None`` for a file that is not a TIFF, or whose
-    directories cannot be parsed, leaving the reader that opens it to report the failure.
+    chained or SubIFD pyramid is included, in file order. For single-sample directories
+    also check tile or strip byte counts without reading pixels. Returns ``None`` for
+    non-TIFFs and unparseable directories, leaving the reader to report the failure.
     """
     try:
         with open(path, "rb") as handle:
@@ -182,19 +188,38 @@ def _parse(handle) -> tuple[TiffSampleFormat, ...] | None:
         if offset == 0 or offset in seen:
             continue
         seen.add(offset)
-        directory = _read_directory(handle, offset, layout)
+        directory = _read_directory(handle, offset, layout, len(formats))
         if directory is None:
             return None
-        values, next_offset, sub_ifds = directory
-        formats.append(_sample_format(len(formats), values))
+        sample_format, next_offset, sub_ifds = directory
+        formats.append(sample_format)
         pending.append(int(next_offset))
         pending.extend(int(sub_ifd) for sub_ifd in reversed(sub_ifds))
     return tuple(formats)
 
 
+def _has_zero_byte_count(handle, layout: _Layout, entry: bytes) -> bool:
+    """Scan potentially large tile tables in bounded chunks. A zero means no payload."""
+    _, field_type, count, offset = struct.unpack(layout.endian + layout.entry_format, entry)
+    size = _INTEGER_TYPE_SIZES[field_type]
+    code = _INTEGER_TYPE_FORMATS[field_type]
+    if count * size <= layout.inline_capacity:
+        payload = entry[-layout.inline_capacity :][: count * size]
+        return 0 in struct.unpack(f"{layout.endian}{count}{code}", payload)
+
+    handle.seek(offset)
+    while count:
+        n = min(count, 65536 // size)
+        payload = handle.read(n * size)
+        if 0 in struct.unpack(f"{layout.endian}{n}{code}", payload):
+            return True
+        count -= n
+    return False
+
+
 def _read_directory(
-    handle, offset: int, layout: _Layout
-) -> tuple[dict[int, tuple[int, ...]], int, tuple[int, ...]] | None:
+    handle, offset: int, layout: _Layout, directory: int
+) -> tuple[TiffSampleFormat, int, tuple[int, ...]] | None:
     handle.seek(offset)
     count_size = struct.calcsize(layout.endian + layout.count_format)
     count_bytes = handle.read(count_size)
@@ -211,7 +236,10 @@ def _read_directory(
     (next_offset,) = struct.unpack(layout.endian + layout.offset_format, next_bytes)
 
     values: dict[int, tuple[int, ...]] = {}
+    byte_counts = None
     wanted = {
+        _TAG_IMAGE_WIDTH,
+        _TAG_IMAGE_LENGTH,
         _TAG_PHOTOMETRIC,
         _TAG_SAMPLES_PER_PIXEL,
         _TAG_BITS_PER_SAMPLE,
@@ -223,7 +251,12 @@ def _read_directory(
         tag, field_type, value_count, raw = struct.unpack(
             layout.endian + layout.entry_format, entry
         )
-        if tag not in wanted or field_type not in _INTEGER_TYPE_SIZES:
+        if field_type not in _INTEGER_TYPE_SIZES:
+            continue
+        if tag in (_TAG_TILE_BYTE_COUNTS, _TAG_STRIP_BYTE_COUNTS):
+            byte_counts = entry
+            continue
+        if tag not in wanted:
             continue
         item_size = _INTEGER_TYPE_SIZES[field_type]
         item_format = _INTEGER_TYPE_FORMATS[field_type]
@@ -236,21 +269,28 @@ def _read_directory(
             if len(payload) < total:
                 return None
         values[tag] = struct.unpack(layout.endian + item_format * value_count, payload)
-    return values, int(next_offset), values.get(_TAG_SUB_IFDS, ())
 
-
-def _sample_format(directory: int, values: dict[int, tuple[int, ...]]) -> TiffSampleFormat:
     samples_per_pixel = values.get(_TAG_SAMPLES_PER_PIXEL, (1,))[0]
     bits_per_sample = values.get(_TAG_BITS_PER_SAMPLE, (1,))
     sample_format = values.get(_TAG_SAMPLE_FORMAT, (SAMPLE_FORMAT_UNSIGNED,))[0]
     photometric = values.get(_TAG_PHOTOMETRIC, (PHOTOMETRIC_MINISBLACK,))[0]
-    return TiffSampleFormat(
+    sample = TiffSampleFormat(
         directory=directory,
         bits_per_sample=tuple(int(value) for value in bits_per_sample),
         sample_format=int(sample_format),
         samples_per_pixel=int(samples_per_pixel),
         photometric=int(photometric),
+        dimensions=(
+            values.get(_TAG_IMAGE_WIDTH, (0,))[0],
+            values.get(_TAG_IMAGE_LENGTH, (0,))[0],
+        ),
+        has_unwritten_segments=(
+            samples_per_pixel == 1
+            and byte_counts is not None
+            and _has_zero_byte_count(handle, layout, byte_counts)
+        ),
     )
+    return sample, int(next_offset), values.get(_TAG_SUB_IFDS, ())
 
 
 __all__ = [
