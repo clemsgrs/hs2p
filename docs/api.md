@@ -222,15 +222,17 @@ min-is-black or RGB samples (min-is-white is inverted on decode). `auto` reads e
 directory first, a pyramid's reduced levels included, and selects `tifffile`
 (`pip install "hs2p[tifffile]"`) when any directory stores another sample layout; that
 reader returns pyramidal TIFF masks losslessly in their stored dtype, so a 16-bit label
-300 still fails validation as out of range instead of decoding as 1. Explicit display
-readers reject layouts that would silently change label values at open time.
+300 still fails validation as out of range instead of decoding as 1.
 
-For an otherwise display-safe TIFF mask with unwritten tiles or strips in any
-single-channel directory, `auto` probes `tifffile` and then `openslide`. This prevents
-cuCIM from silently clearing stored labels alongside an unwritten segment. The result
-keeps `requested_mask_backend="auto"` and records the selected reader in `mask_backend`.
-Other native mask formats use the usual `cucim → vips → openslide → asap` chain.
-Mask probes do not require spacing metadata.
+An unwritten TIFF tile or strip has a zero byte count. Sparse gray+alpha and RGBA
+masks require `tifffile` because applying alpha can change stored IDs. Every channel,
+including alpha, must replicate the label. An explicit display reader raises
+`ValueError` at mask open for these masks and other layouts that would change labels.
+
+For an otherwise display-safe mask with unwritten segments in a single-channel
+directory, `auto` probes `tifffile` and then `openslide`. Other native mask formats use
+the usual `cucim → vips → openslide → asap` chain. Mask probes need no spacing metadata.
+The result keeps `requested_mask_backend="auto"` and records the reader in `mask_backend`.
 
 **Alignment.** `align_to(reference_spacing_um=..., reference_dimensions=...)` binds the
 mask to a slide's level-0 grid, which the mask must cover in full from a shared origin.

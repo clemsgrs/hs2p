@@ -13,6 +13,7 @@ from hs2p.api import (
     save_tiling_result,
     tile_slide,
 )
+from hs2p.mask import Mask, TissueLabels
 from hs2p.wsi.reader import open_slide, resolve_mask_backend
 
 tifffile = pytest.importorskip("tifffile")
@@ -56,9 +57,29 @@ def test_auto_preserves_stored_labels_beside_unwritten_tiles(sparse_mask):
             np.testing.assert_array_equal(labels, expected, err_msg=f"level {level}")
 
 
-def test_tiling_keeps_the_tissue_half_of_a_sparse_mask(sparse_mask, tmp_path):
+def _write_sparse_alpha_mask(*, path, channels, alpha=1):
+    tissue = np.ones((64, 64, channels), np.uint8)
+    tissue[..., -1] = alpha
+    tifffile.imwrite(
+        path,
+        iter([tissue, None, tissue, None]),
+        shape=(128, 128, channels),
+        dtype=np.uint8,
+        tile=(64, 64),
+        extrasamples=["unassalpha"],
+        photometric="minisblack" if channels == 2 else "rgb",
+    )
+    return path
+
+
+@pytest.mark.parametrize("channels", [1, 2, 4], ids=["gray", "gray-alpha", "rgba"])
+def test_tiling_keeps_the_tissue_half_of_a_sparse_mask(sparse_mask, tmp_path, channels):
     from PIL import Image
 
+    if channels != 1:
+        sparse_mask = _write_sparse_alpha_mask(
+            path=tmp_path / "alpha.tif", channels=channels
+        )
     slide_path = tmp_path / "slide.png"
     Image.new("RGB", (128, 128), color=(120, 120, 120)).save(slide_path)
     result = tile_slide(
@@ -94,6 +115,28 @@ def test_tiling_keeps_the_tissue_half_of_a_sparse_mask(sparse_mask, tmp_path):
         (32, 64),
         (32, 96),
     ]
+
+
+def test_sparse_alpha_does_not_fall_back_to_a_display_reader(tmp_path, monkeypatch):
+    path = _write_sparse_alpha_mask(path=tmp_path / "alpha.tif", channels=4)
+    monkeypatch.setitem(sys.modules, "tifffile", None)
+    with pytest.raises(RuntimeError, match=r"hs2p\[tifffile\]"):
+        Mask(path=path, labels=TissueLabels(background=0, tissue=1))
+
+
+@pytest.mark.parametrize("backend", ["openslide", "pil"])
+def test_sparse_alpha_display_reader_cannot_rewrite_labels(tmp_path, backend):
+    path = _write_sparse_alpha_mask(path=tmp_path / "alpha.tif", channels=4)
+    with pytest.raises(ValueError, match=rf"{backend} backend .*alpha"):
+        Mask(path=path, labels=TissueLabels(background=0, tissue=1), backend=backend)
+
+
+def test_sparse_alpha_must_replicate_the_label_channel(tmp_path):
+    path = _write_sparse_alpha_mask(path=tmp_path / "alpha.tif", channels=2, alpha=255)
+    with Mask(path=path, labels=TissueLabels(background=0, tissue=1)) as mask:
+        aligned = mask.align_to(reference_spacing_um=1, reference_dimensions=(128, 128))
+        with pytest.raises(ValueError, match="channels differ"):
+            aligned.read_full(target_spacing_um=1, target_dimensions=(128, 128))
 
 
 def test_auto_detects_unwritten_tiles_only_in_a_reduced_subifd(tmp_path):
@@ -212,3 +255,35 @@ def test_cucim_checks_the_failed_level_even_with_an_rgb_page(tmp_path, rgb_shape
     with open_slide(path, "cucim", require_spacing=False) as reader:
         with pytest.raises(RuntimeError, match=r"mixed.tif.*level=0"):
             reader.read_level(0)
+
+
+@pytest.mark.parametrize("missing", [0, 1], ids=["inside-probe", "outside-probe"])
+def test_auto_reads_sparse_grayscale_slide_even_when_probe_sees_only_stored_pixels(
+    tmp_path, missing
+):
+    pytest.importorskip("cucim")
+    pytest.importorskip("openslide")
+    path = tmp_path / "gray.tif"
+    tifffile.imwrite(
+        path,
+        np.full((64, 128), 120, np.uint8),
+        tile=(64, 64),
+        resolution=(10000, 10000),
+        resolutionunit="CENTIMETER",
+    )
+    # A None in the first position is not portable across tifffile writers.
+    with tifffile.TiffFile(path, mode="r+b") as tif:
+        for name in ("TileByteCounts", "TileOffsets"):
+            tag = tif.pages[0].tags[name]
+            values = list(tag.value)
+            values[missing] = 0
+            tag.overwrite(values)
+
+    expected = np.full((64, 128, 3), 120, np.uint8)
+    expected[:, 64 * missing : 64 * (missing + 1)] = 0
+    with open_slide(path, "auto") as reader:
+        np.testing.assert_array_equal(reader.read_level(0), expected)
+        np.testing.assert_array_equal(
+            reader.read_region((64 * missing, 0), 0, (64, 64)),
+            np.zeros((64, 64, 3), np.uint8),
+        )

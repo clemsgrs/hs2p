@@ -73,6 +73,12 @@ class TiffSampleFormat:
     has_unwritten_segments: bool = False
 
     @property
+    def has_sparse_alpha(self) -> bool:
+        # A display reader may apply or drop the extra sample. Even a replicated
+        # [1, 1, 1, 1] label can then become background.
+        return self.has_unwritten_segments and self.samples_per_pixel in (2, 4)
+
+    @property
     def is_lossless_for_display_readers(self) -> bool:
         """True when 8-bit RGB display decoding returns the stored sample values.
 
@@ -85,6 +91,7 @@ class TiffSampleFormat:
             all(bits == 8 for bits in self.bits_per_sample)
             and self.sample_format == SAMPLE_FORMAT_UNSIGNED
             and self.photometric in LOSSLESS_PHOTOMETRICS
+            and not self.has_sparse_alpha
         )
 
     def display_conversion(self) -> str:
@@ -97,6 +104,8 @@ class TiffSampleFormat:
             return "inverts"
         if self.photometric == PHOTOMETRIC_PALETTE:
             return "expands from palette indices to colors"
+        if self.has_sparse_alpha:
+            return "may change by applying or discarding alpha in a sparse mask"
         return "converts to RGB"
 
     def describe(self) -> str:
@@ -115,9 +124,9 @@ def read_tiff_sample_formats(path: str | Path) -> tuple[TiffSampleFormat, ...] |
     """Return the sample format of every image directory in ``path``.
 
     Walks the main directory chain and each directory's SubIFDs, so every level of a
-    chained or SubIFD pyramid is included, in file order. For single-sample directories
-    also check tile or strip byte counts without reading pixels. Returns ``None`` for
-    non-TIFFs and unparseable directories, leaving the reader to report the failure.
+    chained or SubIFD pyramid is included, in file order. For grayscale and alpha
+    layouts also check tile or strip byte counts without reading pixels. Returns
+    ``None`` for non-TIFFs and unparseable directories.
     """
     try:
         with open(path, "rb") as handle:
@@ -132,13 +141,14 @@ def find_lossy_tiff_directory(path: str | Path) -> TiffSampleFormat | None:
     ``None`` means every directory is lossless for display readers, or the file is not a
     parseable TIFF.
     """
-    sample_formats = read_tiff_sample_formats(path)
-    if sample_formats is None:
-        return None
-    for sample_format in sample_formats:
-        if not sample_format.is_lossless_for_display_readers:
-            return sample_format
-    return None
+    return first_lossy_directory(read_tiff_sample_formats(path) or ())
+
+
+def first_lossy_directory(
+    formats: tuple[TiffSampleFormat, ...],
+) -> TiffSampleFormat | None:
+    """Find the first unsafe layout in an already inspected pyramid."""
+    return next((fmt for fmt in formats if not fmt.is_lossless_for_display_readers), None)
 
 
 @dataclass(frozen=True)
@@ -188,7 +198,9 @@ def _parse(handle) -> tuple[TiffSampleFormat, ...] | None:
         if offset == 0 or offset in seen:
             continue
         seen.add(offset)
-        directory = _read_directory(handle, offset, layout, len(formats))
+        directory = _read_directory(
+            handle=handle, offset=offset, layout=layout, directory=len(formats)
+        )
         if directory is None:
             return None
         sample_format, next_offset, sub_ifds = directory
@@ -198,7 +210,7 @@ def _parse(handle) -> tuple[TiffSampleFormat, ...] | None:
     return tuple(formats)
 
 
-def _has_zero_byte_count(handle, layout: _Layout, entry: bytes) -> bool:
+def _has_zero_byte_count(*, handle, layout: _Layout, entry: bytes) -> bool:
     """Scan potentially large tile tables in bounded chunks. A zero means no payload."""
     _, field_type, count, offset = struct.unpack(layout.endian + layout.entry_format, entry)
     size = _INTEGER_TYPE_SIZES[field_type]
@@ -218,7 +230,7 @@ def _has_zero_byte_count(handle, layout: _Layout, entry: bytes) -> bool:
 
 
 def _read_directory(
-    handle, offset: int, layout: _Layout, directory: int
+    *, handle, offset: int, layout: _Layout, directory: int
 ) -> tuple[TiffSampleFormat, int, tuple[int, ...]] | None:
     handle.seek(offset)
     count_size = struct.calcsize(layout.endian + layout.count_format)
@@ -271,26 +283,35 @@ def _read_directory(
         values[tag] = struct.unpack(layout.endian + item_format * value_count, payload)
 
     samples_per_pixel = values.get(_TAG_SAMPLES_PER_PIXEL, (1,))[0]
+    sparse = (
+        samples_per_pixel in (1, 2, 4)
+        and byte_counts is not None
+        and _has_zero_byte_count(handle=handle, layout=layout, entry=byte_counts)
+    )
+    sample = _sample_format(
+        directory=directory, values=values, samples_per_pixel=samples_per_pixel, sparse=sparse
+    )
+    return sample, int(next_offset), values.get(_TAG_SUB_IFDS, ())
+
+
+def _sample_format(
+    *, directory: int, values: dict[int, tuple[int, ...]], samples_per_pixel: int, sparse: bool
+) -> TiffSampleFormat:
     bits_per_sample = values.get(_TAG_BITS_PER_SAMPLE, (1,))
     sample_format = values.get(_TAG_SAMPLE_FORMAT, (SAMPLE_FORMAT_UNSIGNED,))[0]
     photometric = values.get(_TAG_PHOTOMETRIC, (PHOTOMETRIC_MINISBLACK,))[0]
-    sample = TiffSampleFormat(
+    return TiffSampleFormat(
         directory=directory,
         bits_per_sample=tuple(int(value) for value in bits_per_sample),
         sample_format=int(sample_format),
-        samples_per_pixel=int(samples_per_pixel),
+        samples_per_pixel=samples_per_pixel,
         photometric=int(photometric),
         dimensions=(
             values.get(_TAG_IMAGE_WIDTH, (0,))[0],
             values.get(_TAG_IMAGE_LENGTH, (0,))[0],
         ),
-        has_unwritten_segments=(
-            samples_per_pixel == 1
-            and byte_counts is not None
-            and _has_zero_byte_count(handle, layout, byte_counts)
-        ),
+        has_unwritten_segments=sparse,
     )
-    return sample, int(next_offset), values.get(_TAG_SUB_IFDS, ())
 
 
 __all__ = [
@@ -302,5 +323,6 @@ __all__ = [
     "SAMPLE_FORMAT_UNSIGNED",
     "TiffSampleFormat",
     "find_lossy_tiff_directory",
+    "first_lossy_directory",
     "read_tiff_sample_formats",
 ]

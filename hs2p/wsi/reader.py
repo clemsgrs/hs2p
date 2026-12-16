@@ -22,7 +22,7 @@ from hs2p.wsi.backends import (
 )
 from hs2p.wsi.backends.cucim import CuCIMClearedWindowError
 from hs2p.wsi.geometry import LevelSelection, select_level, select_level_for_downsample
-from hs2p.wsi.tiff_header import read_tiff_sample_formats
+from hs2p.wsi.tiff_header import first_lossy_directory, read_tiff_sample_formats
 
 AUTO_BACKEND = "auto"
 AUTO_BACKEND_ORDER = ("cucim", "vips", "openslide", "asap")
@@ -351,7 +351,8 @@ def resolve_mask_backend(requested_backend: str, *, mask_path: Path) -> BackendS
     reduced pyramid levels included: a directory whose samples a display reader would
     rescale, convert, invert or expand (anything but 8-bit unsigned min-is-black or RGB)
     selects ``tifffile``, the lossless label reader, and records which directory and why.
-    Sparse single-channel TIFFs also need a reader that preserves stored labels next
+    Sparse alpha masks also require ``tifffile``, since applying alpha can rewrite
+    labels. Sparse single-channel TIFFs need a reader that preserves stored labels next
     to unwritten tiles or strips. Other files use the same format-aware chain as a slide
     (:func:`resolve_backend`), without requiring spacing metadata: a mask's spacing comes
     from its dimensions relative to the slide, so an untagged TIFF is a valid mask.
@@ -364,7 +365,7 @@ def resolve_mask_backend(requested_backend: str, *, mask_path: Path) -> BackendS
             tried=(requested_backend,),
         )
     formats = read_tiff_sample_formats(mask_path) or ()
-    lossy = next((f for f in formats if not f.is_lossless_for_display_readers), None)
+    lossy = first_lossy_directory(formats)
     if lossy is not None:
         return BackendSelection(
             backend=LOSSLESS_LABEL_BACKEND,
@@ -374,9 +375,9 @@ def resolve_mask_backend(requested_backend: str, *, mask_path: Path) -> BackendS
             ),
             tried=(LOSSLESS_LABEL_BACKEND,),
         )
-    for directory in formats:
-        if directory.has_unwritten_segments:
-            return _resolve_sparse_mask_backend(mask_path, directory.directory)
+    for fmt in formats:
+        if fmt.has_unwritten_segments:
+            return _resolve_sparse_mask_backend(mask_path, fmt.directory)
     return resolve_backend(requested_backend, wsi_path=mask_path, require_spacing=False)
 
 

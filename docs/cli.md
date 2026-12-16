@@ -116,7 +116,7 @@ With `auto`, each path is resolved independently:
 
 - `.png`, `.jpg`, and `.jpeg` suffixes (case-insensitive) select PIL only. Corrupt, unsupported, or oversized flat rasters fail without trying another reader.
 - Other inputs probe `cucim → vips → openslide → asap` and stop at the first reader that opens the file and decodes a small region at the top-left of every pyramid level. A TIFF can use a different codec at each level (for example JPEG 2000 at full resolution with JPEG overviews), so a reader that opens a file but cannot decode one of its levels is skipped, and the selection reason records it (for example, `cuCIM could not decode the source`). PIL is not part of this chain.
-- Masks use the same chain without requiring spacing metadata, subject to the two TIFF rules below. The `mask_backend.selected` event reports the selected reader and reason.
+- Masks use the same chain without requiring spacing metadata, subject to the TIFF rules below. The `mask_backend.selected` event reports the selected reader and reason.
 
 Source masks need no spacing metadata: a flat PNG/JPEG or untagged TIFF mask is aligned to
 its slide by dimensions (see [Source masks](api.md#source-masks)).
@@ -130,13 +130,15 @@ time, with a message naming the offending directory and pointing at
 `tiling.mask_backend: tifffile`, which reads pyramidal TIFF masks losslessly. Re-exporting
 every level of the mask as 8-bit unsigned min-is-black samples is the alternative.
 
-Otherwise, if any single-channel TIFF directory contains an unwritten tile or strip
-(zero byte count), `auto` probes `tifffile` first and OpenSlide second. Install
-`hs2p[tifffile]` for sparse masks that OpenSlide cannot read. These masks can trigger
-a cuCIM failure that erases stored labels in the same window. An explicit `cucim`
-read raises if cuCIM clears the entire RGBA window of a grayscale level, including
-its normally opaque alpha channel. If this happens during a probe, selection stops
-so another reader cannot hide a damaged tile. A valid all-background mask remains valid.
+A sparse TIFF level has at least one unwritten tile or strip (zero byte count).
+cuCIM's RGBA decoder can erase stored pixels in a window that overlaps one.
+
+- **Slides.** `auto` skips cuCIM for sparse grayscale and alpha levels even if the probe lands on a stored tile. RGB slide selection and batching are unchanged. Explicit cuCIM reads of an affected level raise an error even for windows containing only stored tiles.
+- **Masks.** Sparse gray+alpha and RGBA levels require `hs2p[tifffile]`. Applying alpha can change label IDs, so all stored channels must match. For otherwise display-safe masks with sparse single-channel levels, `auto` probes `tifffile` first and OpenSlide second.
+
+On a dense grayscale level, a cuCIM window cleared to transparent black signals a
+failed read. This stops selection for both slides and masks so another reader cannot
+hide a damaged tile. A genuine all-background mask remains valid.
 
 Selection does not inspect mask labels or retry after a later decode failure: a reader that decodes the probed region of every level but fails elsewhere, for example on one corrupt tile, stays selected. If a native reader cannot decode a mask's pixels, explicitly set `tiling.mask_backend` to a reader that can decode it. Explicit reader choices are authoritative. Missing or incompatible mask backends fail with the mask path and backend in the error; a slide without a source mask does not check mask-reader availability.
 
