@@ -7,6 +7,7 @@
   #167, #195): the `open_mask_reader` helper and the `WSI` attached-mask path this ADR
   originally described no longer exist. The independent mask-backend decision stands; every
   source mask is now opened as an `hs2p.mask.Mask`.
+- Amended for #290 to distinguish sparse TIFF slides and masks during selection.
 
 ## Context
 
@@ -21,9 +22,13 @@ cannot), and there was no way to express that without changing the slide backend
 `TilingConfig` gains a second field, `mask_backend`, alongside `backend`. The slide backend is
 resolved only from the slide path and the mask backend only from the source-mask path — the two
 roles are independent, and neither role's backend resolution influences the
-other. Both share one format-aware selection policy: `auto` selects only PIL for
-`.png`, `.jpg`, and `.jpeg` suffixes, and uses the cuCIM, VIPS, OpenSlide, then
-ASAP openability chain for other inputs. PIL is never included in that chain.
+other. For `.png`, `.jpg`, and `.jpeg` suffixes `auto` selects only PIL. Other
+inputs normally probe cuCIM, VIPS, OpenSlide, then ASAP at every level.
+Sparse slide levels that cuCIM decodes as RGBA disqualify that reader.
+Masks that risk display conversion, including sparse grayscale and RGB masks
+with extra samples, require tifffile. Otherwise a sparse single-channel mask
+probes tifffile and then OpenSlide. Sparse planar RGB uses OpenSlide because
+the tifffile backend requires contiguous samples. See the [backend rules](../cli.md#backends).
 Selection never inspects decoded label semantics or retries after selection. A
 selected decoder is authoritative for that read (ADR 0001 still holds). A
 native-backend slide probe receives the user's level-0 spacing override so it
@@ -31,7 +36,7 @@ can open a slide with missing native spacing metadata; probe-time
 spacing-conflict warnings are suppressed, and only the selected reader emits
 the contextual warning.
 
-Both fields accept only `auto`, `cucim`, `asap`, `openslide`, `pil`, `vips`; null and unknown values
+Both fields accept `auto`, `cucim`, `asap`, `openslide`, `pil`, `vips` and `tifffile`. Null and unknown values
 fail configuration validation, including when a `TilingConfig` is constructed directly in
 Python (which is keyword-only, and validates the `requested_*` provenance fields on the same
 allowlist). A slide with no source mask never resolves or validates mask-backend availability,

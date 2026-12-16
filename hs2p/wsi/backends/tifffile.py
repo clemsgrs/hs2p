@@ -182,6 +182,23 @@ class TifffileReader:
     def _samples(self, level: int) -> int:
         return int(self._pages[level].samplesperpixel)
 
+    def has_alpha(self, level: int) -> bool:
+        """Whether this gray or RGB page explicitly tags its last sample as alpha."""
+        from tifffile import EXTRASAMPLE, PHOTOMETRIC
+
+        page = self._pages[level]
+        if page.extrasamples not in (
+            (EXTRASAMPLE.ASSOCALPHA,),
+            (EXTRASAMPLE.UNASSALPHA,),
+        ):
+            return False
+        if page.photometric == PHOTOMETRIC.RGB:
+            return page.samplesperpixel == 4
+        return page.samplesperpixel == 2 and page.photometric in (
+            PHOTOMETRIC.MINISBLACK,
+            PHOTOMETRIC.MINISWHITE,
+        )
+
     def _canvas(self, *, width: int, height: int, level: int) -> np.ndarray:
         samples = self._samples(level)
         shape = (height, width) if samples == 1 else (height, width, samples)

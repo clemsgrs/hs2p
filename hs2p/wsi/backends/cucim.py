@@ -4,6 +4,7 @@ import os
 import sys
 import threading
 import weakref
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -16,6 +17,7 @@ from hs2p.wsi.backends.common import (
     resolve_padded_read_bounds,
 )
 from hs2p.wsi.geometry import compute_level_spacings
+from hs2p.wsi.tiff_header import TiffSampleFormat, read_tiff_sample_formats
 
 
 # Read once, as of hs2p's import: a program may set it later for its child processes,
@@ -181,8 +183,7 @@ def supports_cucim_path(path: str | Path) -> bool:
     return Path(path).suffix.lower() in CUCIM_SUPPORTED_SUFFIXES
 
 
-def _as_rgb_uint8(region: Any) -> np.ndarray:
-    arr = np.asarray(region)
+def _as_rgb_uint8(arr: np.ndarray) -> np.ndarray:
     if arr.ndim == 2:
         arr = np.stack([arr, arr, arr], axis=-1)
     if arr.shape[-1] == 1:
@@ -237,6 +238,10 @@ def _extract_spacing_from_metadata(metadata: dict[str, Any]) -> float | None:
     return None
 
 
+class CuCIMClearedWindowError(RuntimeError):
+    """cuSlide replaced a failed grayscale read with transparent black."""
+
+
 class CuCIMReader:
     def __init__(
         self,
@@ -269,6 +274,7 @@ class CuCIMReader:
                         os.environ.pop("CUFILE_ENV_PATH_JSON", None)
             self._slide = cu_image(str(path))
         self._gpu_decode = bool(gpu_decode)
+        self._path = path
         self._metadata = getattr(self._slide, "metadata", {}) or {}
         cucim_meta = (
             self._metadata.get("cucim", {}) if isinstance(self._metadata, dict) else {}
@@ -357,9 +363,53 @@ class CuCIMReader:
                 device="cuda" if self._gpu_decode else "cpu",
             )
 
+    @cached_property
+    def _tiff_formats(self) -> tuple[TiffSampleFormat, ...]:
+        return read_tiff_sample_formats(self._path) or ()
+
+    def _decode_region(
+        self, *, region: Any, level: int, location: tuple[int, int]
+    ) -> np.ndarray:
+        pixels = np.asarray(region)
+        # Only cuSlide's RGBA path can clear a whole window on a failed TIFF read.
+        # The RGB fast path never needs a second header read.
+        if pixels.ndim != 3 or pixels.shape[-1] != 4:
+            return _as_rgb_uint8(pixels)
+
+        # Match by dimensions because cuCIM can reorder TIFF directories. Reject
+        # sparse levels even if the auto probe happened to hit a stored tile.
+        layouts = [
+            fmt
+            for fmt in self._tiff_formats
+            if fmt.dimensions == self._level_dimensions[level]
+        ]
+        if any(fmt.has_unwritten_segments for fmt in layouts):
+            raise RuntimeError(
+                f"cuCIM cannot reliably decode sparse TIFF path={self._path}, "
+                f"level={level} with unwritten tiles or strips. Use backend='auto'."
+            )
+
+        # A dense grayscale read must be opaque even for black pixels. Propagate
+        # this failure through probing, while allowing genuine transparency.
+        samples = {fmt.samples_per_pixel for fmt in layouts}
+        if (
+            1 in samples
+            and samples <= {1, 3}
+            and pixels.size
+            and pixels[0, 0, 3] == 0
+            and not pixels.any()
+        ):
+            raise CuCIMClearedWindowError(
+                "cuCIM returned a cleared RGBA window for single-channel TIFF "
+                f"path={self._path}, level={level}, location={location}, "
+                f"size={(pixels.shape[1], pixels.shape[0])}. Check for damaged tiles or strips."
+            )
+        return _as_rgb_uint8(pixels)
+
     def read_level(self, level: int) -> np.ndarray:
         dims = self._level_dimensions[level]
-        return _as_rgb_uint8(self._read_region((0, 0), dims, level=level))
+        region = self._read_region((0, 0), dims, level=level)
+        return self._decode_region(region=region, level=level, location=(0, 0))
 
     def read_region(
         self,
@@ -377,8 +427,12 @@ class CuCIMReader:
         if read_width <= 0 or read_height <= 0:
             return bounds.canvas
 
-        region = _as_rgb_uint8(
-            self._read_region(bounds.read_location, bounds.read_size, level=int(level))
+        region = self._decode_region(
+            region=self._read_region(
+                bounds.read_location, bounds.read_size, level=int(level)
+            ),
+            level=level,
+            location=bounds.read_location,
         )
         return paste_region(
             canvas=bounds.canvas, region=region, paste_offset=bounds.paste_offset
@@ -419,7 +473,9 @@ class CuCIMReader:
                 device="cuda" if self._gpu_decode else "cpu",
             )
         for bounds, region in zip(bounds_per_location, regions):
-            arr = _as_rgb_uint8(region)
+            arr = self._decode_region(
+                region=region, level=level, location=bounds.read_location
+            )
             yield paste_region(
                 canvas=bounds.canvas, region=arr, paste_offset=bounds.paste_offset
             )

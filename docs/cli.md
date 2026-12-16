@@ -108,7 +108,7 @@ Annotation sampling supports filled mask previews and a tiling-grid preview for 
 | `vips` | `pip install "hs2p[vips]"` | libvips must also be available. |
 | `asap` | `pip install "hs2p[asap]"` | Native ASAP with its Python bindings must also be installed. |
 | `cucim` | `pip install "hs2p[cucim]"` | The extra supplies the CUDA 12 cuCIM stack. |
-| `tifffile` | `pip install "hs2p[tifffile]"` | Lossless TIFF reader for label masks; returns stored samples in their stored dtype. Explicit only, never chosen by `auto`. |
+| `tifffile` | `pip install "hs2p[tifffile]"` | Reads stored TIFF labels in their original dtype. Only masks can select it automatically. |
 
 `pip install "hs2p[all]"` installs all reader extras and the optional TurboJPEG encoder; it does not install SAM2 or replace native system prerequisites.
 
@@ -116,7 +116,7 @@ With `auto`, each path is resolved independently:
 
 - `.png`, `.jpg`, and `.jpeg` suffixes (case-insensitive) select PIL only. Corrupt, unsupported, or oversized flat rasters fail without trying another reader.
 - Other inputs probe `cucim → vips → openslide → asap` and stop at the first reader that opens the file and decodes a small region at the top-left of every pyramid level. A TIFF can use a different codec at each level (for example JPEG 2000 at full resolution with JPEG overviews), so a reader that opens a file but cannot decode one of its levels is skipped, and the selection reason records it (for example, `cuCIM could not decode the source`). PIL is not part of this chain.
-- A mask path is resolved with the same chain, but the probe does not require spacing metadata (a mask's spacing comes from its dimensions), and the TIFF header is read first: samples that are not 8-bit unsigned, non-palette select `tifffile` directly, with the reason recorded in the `mask_backend.selected` event and the resolved `mask_backend` provenance. A slide path never selects `tifffile`.
+- Masks use the same chain without requiring spacing metadata, subject to the TIFF rules below. The `mask_backend.selected` event reports the selected reader and reason.
 
 Source masks need no spacing metadata: a flat PNG/JPEG or untagged TIFF mask is aligned to
 its slide by dimensions (see [Source masks](api.md#source-masks)).
@@ -129,6 +129,16 @@ included, is routed to `tifffile` by `auto`; an explicit display reader refuses 
 time, with a message naming the offending directory and pointing at
 `tiling.mask_backend: tifffile`, which reads pyramidal TIFF masks losslessly. Re-exporting
 every level of the mask as 8-bit unsigned min-is-black samples is the alternative.
+
+A sparse TIFF level has at least one unwritten tile or strip (zero byte count).
+cuCIM's RGBA decoder can erase stored pixels in a window that overlaps one.
+
+- **Slides.** `auto` skips cuCIM for sparse levels decoded as RGBA, including grayscale and planar RGB, even if the probe lands on a stored tile. The RGB fast path and batching are unchanged. Explicit cuCIM reads of an affected level raise an error even for windows containing only stored tiles.
+- **Masks.** Sparse grayscale and RGB levels with extra samples require `hs2p[tifffile]`. On gray+alpha and RGBA pages, hs2p ignores explicitly tagged alpha and requires all label channels to match. For otherwise display-safe sparse single-channel masks, `auto` probes `tifffile` first and OpenSlide second. Sparse planar RGB uses `hs2p[openslide]`.
+
+On a dense grayscale level, a cuCIM window cleared to transparent black signals a
+failed read. This stops selection for both slides and masks so another reader cannot
+hide a damaged tile. A genuine all-background mask remains valid.
 
 Selection does not inspect mask labels or retry after a later decode failure: a reader that decodes the probed region of every level but fails elsewhere, for example on one corrupt tile, stays selected. If a native reader cannot decode a mask's pixels, explicitly set `tiling.mask_backend` to a reader that can decode it. Explicit reader choices are authoritative. Missing or incompatible mask backends fail with the mask path and backend in the error; a slide without a source mask does not check mask-reader availability.
 

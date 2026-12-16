@@ -57,6 +57,7 @@ def test_8bit_unsigned_minisblack_is_lossless_for_display_readers(
             sample_format=1,
             samples_per_pixel=1,
             photometric=1,
+            dimensions=(16, 16),
         ),
     )
     assert sample_formats[0].is_lossless_for_display_readers

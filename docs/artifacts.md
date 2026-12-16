@@ -194,6 +194,12 @@ Requested backend names are provenance only: changing `auto` to the same resolve
 reader does not invalidate the artifacts. Batch annotation sampling currently
 rejects both `resume` and `read_coordinates_from`.
 
+**Upgrading from 6.1.3 or earlier.** The [sparse TIFF rules](cli.md#backends)
+can change the resolved reader even when only an unused pyramid level has unwritten
+tiles. If resume reports `mask_backend mismatch` for a previous cuCIM result,
+recompute coordinates in a fresh output directory. This also applies to masks
+that previously produced nonempty results.
+
 Older metadata or process lists missing the mask-backend fields are rejected.
 Recompute those artifacts with the current schema before reusing them.
 

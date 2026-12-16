@@ -13,6 +13,8 @@ import cv2
 import numpy as np
 
 from hs2p.configs.resolvers import validate_pixel_mapping
+from hs2p.wsi.backends.pil import supports_pil_path
+from hs2p.wsi.backends.tifffile import TifffileReader
 from hs2p.wsi.geometry import (
     LevelSelection,
     compute_level_spacings,
@@ -25,7 +27,7 @@ from hs2p.wsi.reader import (
     open_slide,
     resolve_mask_backend,
 )
-from hs2p.wsi.tiff_header import find_lossy_tiff_directory
+from hs2p.wsi.tiff_header import find_lossy_tiff_directory, read_tiff_sample_formats
 from hs2p.wsi.types import pixel_values
 
 MAX_LABEL_ID = 255
@@ -516,6 +518,14 @@ class AlignedMask:
                 raise ValueError(message) from error
             raise RuntimeError(message) from error
 
+        # Alpha describes opacity. Never blend it into stored IDs or assume an
+        # unspecified extra sample is alpha just because the channel count fits.
+        if (
+            native.ndim == 3
+            and isinstance(reader, TifffileReader)
+            and reader.has_alpha(level)
+        ):
+            native = native[..., :-1]
         try:
             return _validated_labels(native, declared_ids=mask.labels.ids)
         except ValueError as error:
@@ -629,9 +639,14 @@ def _refuse_lossy_label_decode(*, path: Path, backend: str) -> None:
     are read natively too. The check reads the TIFF header only; a non-TIFF source is
     left to its reader.
     """
-    if backend not in DISPLAY_DECODING_BACKENDS:
+    if backend in DISPLAY_DECODING_BACKENDS:
+        lossy = find_lossy_tiff_directory(path)
+    elif backend == "pil" and not supports_pil_path(path):
+        # PIL preserves scalar label modes, but converts alpha images to RGB.
+        formats = read_tiff_sample_formats(path) or ()
+        lossy = next((fmt for fmt in formats if fmt.has_sparse_extra_samples), None)
+    else:
         return
-    lossy = find_lossy_tiff_directory(path)
     if lossy is None:
         return
     raise ValueError(

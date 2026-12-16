@@ -222,11 +222,20 @@ min-is-black or RGB samples (min-is-white is inverted on decode). `auto` reads e
 directory first, a pyramid's reduced levels included, and selects `tifffile`
 (`pip install "hs2p[tifffile]"`) when any directory stores another sample layout; that
 reader returns pyramidal TIFF masks losslessly in their stored dtype, so a 16-bit label
-300 still fails validation as out of range instead of decoding as 1. Other masks go
-through the usual `cucim → vips → openslide → asap` chain without requiring spacing
-metadata. An explicit display reader asked to open such a mask is refused before it is
-opened (`ValueError`, "Mask open failed ... silently changing label values"), because the
-converted values would pass every later check.
+300 still fails validation as out of range instead of decoding as 1.
+
+An unwritten TIFF tile or strip has a zero byte count. Sparse grayscale or RGB masks
+with extra samples require `tifffile`. An explicit display reader raises `ValueError`
+at mask open because it can apply alpha or discard samples before validation.
+For gray+alpha and RGBA pages, `Mask` ignores the final sample when the TIFF marks it
+as associated or unassociated alpha. Both `[1, 255]` and `[1, 1, 1, 255]` then yield
+label 1. RGB channels and unspecified extra samples must still agree.
+
+For otherwise display-safe sparse single-channel masks, `auto` probes `tifffile` and
+then `openslide`. Sparse planar RGB masks use `openslide` because the `tifffile` backend
+requires contiguous samples. Other native mask formats use the usual
+`cucim → vips → openslide → asap` chain. Mask probes need no spacing metadata.
+The result keeps `requested_mask_backend="auto"` and records the reader in `mask_backend`.
 
 **Alignment.** `align_to(reference_spacing_um=..., reference_dimensions=...)` binds the
 mask to a slide's level-0 grid, which the mask must cover in full from a shared origin.
@@ -247,7 +256,7 @@ nearest the target when it is within 1%, otherwise the coarsest level finer than
 target, and level 0 upsampled when none is fine enough; they resample with
 nearest-neighbour and always return exactly `target_dimensions`. Every
 decode is validated before resampling: integer dtype, values in `0..255`, identical
-channels if any, and only declared IDs; the result is a read-only 2-D `uint8` array in
+label channels if any, and only declared IDs. The result is a read-only 2-D `uint8` array in
 `MaskRead.labels`, with `read_level` and `read_spacing_um` (the effective spacing of the
 level read). A region extending past the slide canvas raises `ValueError`; nothing is
 padded. `dimensions_within_canvas(location=..., target_spacing_um=...,
