@@ -14,6 +14,7 @@ import numpy as np
 
 from hs2p.configs.resolvers import validate_pixel_mapping
 from hs2p.wsi.backends.pil import supports_pil_path
+from hs2p.wsi.backends.tifffile import TifffileReader
 from hs2p.wsi.geometry import (
     LevelSelection,
     compute_level_spacings,
@@ -517,6 +518,14 @@ class AlignedMask:
                 raise ValueError(message) from error
             raise RuntimeError(message) from error
 
+        # Alpha describes opacity. Never blend it into stored IDs or assume an
+        # unspecified extra sample is alpha just because the channel count fits.
+        if (
+            native.ndim == 3
+            and isinstance(reader, TifffileReader)
+            and reader.has_alpha(level)
+        ):
+            native = native[..., :-1]
         try:
             return _validated_labels(native, declared_ids=mask.labels.ids)
         except ValueError as error:
@@ -635,7 +644,7 @@ def _refuse_lossy_label_decode(*, path: Path, backend: str) -> None:
     elif backend == "pil" and not supports_pil_path(path):
         # PIL preserves scalar label modes, but converts alpha images to RGB.
         formats = read_tiff_sample_formats(path) or ()
-        lossy = next((fmt for fmt in formats if fmt.has_sparse_alpha), None)
+        lossy = next((fmt for fmt in formats if fmt.has_sparse_extra_samples), None)
     else:
         return
     if lossy is None:

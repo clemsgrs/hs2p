@@ -22,7 +22,11 @@ from hs2p.wsi.backends import (
 )
 from hs2p.wsi.backends.cucim import CuCIMClearedWindowError
 from hs2p.wsi.geometry import LevelSelection, select_level, select_level_for_downsample
-from hs2p.wsi.tiff_header import first_lossy_directory, read_tiff_sample_formats
+from hs2p.wsi.tiff_header import (
+    TiffSampleFormat,
+    first_lossy_directory,
+    read_tiff_sample_formats,
+)
 
 AUTO_BACKEND = "auto"
 AUTO_BACKEND_ORDER = ("cucim", "vips", "openslide", "asap")
@@ -320,11 +324,11 @@ def _close_all(readers: list[SlideReader]) -> None:
             pass
 
 
-def _resolve_sparse_mask_backend(path: Path, directory: int) -> BackendSelection:
-    # cuCIM's grayscale decoder can clear a whole window when one tile is unwritten.
-    # Only probe readers that preserve neighbouring labels and report decode errors.
-    candidates = (LOSSLESS_LABEL_BACKEND, "openslide")
-    reason = f"sparse mask TIFF directory {directory} has unwritten tiles or strips"
+def _resolve_sparse_mask_backend(path: Path, fmt: TiffSampleFormat) -> BackendSelection:
+    # Our tifffile reader supports only contiguous multi-sample pages.
+    planar_rgb = fmt.samples_per_pixel == 3 and fmt.planar_separate
+    candidates = ("openslide",) if planar_rgb else (LOSSLESS_LABEL_BACKEND, "openslide")
+    reason = f"sparse mask TIFF directory {fmt.directory} has unwritten tiles or strips"
     for index, backend in enumerate(candidates):
         outcome = _probe_backend(
             source_path=str(path),
@@ -339,8 +343,9 @@ def _resolve_sparse_mask_backend(path: Path, directory: int) -> BackendSelection
                 tried=candidates[: index + 1],
             )
         reason += f"; {backend} {outcome.value}"
+    dependency = "hs2p[openslide]" if planar_rgb else "hs2p[tifffile]"
     raise RuntimeError(
-        f"Unable to read {path}: {reason}. Check the mask or install 'hs2p[tifffile]'."
+        f"Unable to read {path}: {reason}. Check the mask or install '{dependency}'."
     )
 
 
@@ -351,9 +356,10 @@ def resolve_mask_backend(requested_backend: str, *, mask_path: Path) -> BackendS
     reduced pyramid levels included: a directory whose samples a display reader would
     rescale, convert, invert or expand (anything but 8-bit unsigned min-is-black or RGB)
     selects ``tifffile``, the lossless label reader, and records which directory and why.
-    Sparse alpha masks also require ``tifffile``, since applying alpha can rewrite
-    labels. Sparse single-channel TIFFs need a reader that preserves stored labels next
-    to unwritten tiles or strips. Other files use the same format-aware chain as a slide
+    Sparse masks with extra samples also require ``tifffile``, since applying alpha or
+    dropping samples can change labels. Sparse single-channel and planar RGB TIFFs
+    need a reader that preserves stored labels next to unwritten tiles or strips.
+    Other files use the same format-aware chain as a slide
     (:func:`resolve_backend`), without requiring spacing metadata: a mask's spacing comes
     from its dimensions relative to the slide, so an untagged TIFF is a valid mask.
     """
@@ -376,8 +382,10 @@ def resolve_mask_backend(requested_backend: str, *, mask_path: Path) -> BackendS
             tried=(LOSSLESS_LABEL_BACKEND,),
         )
     for fmt in formats:
-        if fmt.has_unwritten_segments:
-            return _resolve_sparse_mask_backend(mask_path, fmt.directory)
+        if fmt.has_unwritten_segments and (
+            fmt.samples_per_pixel == 1 or fmt.planar_separate
+        ):
+            return _resolve_sparse_mask_backend(mask_path, fmt)
     return resolve_backend(requested_backend, wsi_path=mask_path, require_spacing=False)
 
 

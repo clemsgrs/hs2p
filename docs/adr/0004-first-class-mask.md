@@ -21,7 +21,9 @@ meaning of its pixels.
   not masks in this sense; they stay in-memory arrays.
 - **Mask label ID**: an integer in `0..255` stored in the raster. Wider integer storage is
   accepted only when every decoded value stays in that range; values outside it, non-integer
-  dtypes and colour rasters (channels that differ) are invalid.
+  dtypes and colour rasters (label channels that differ) are invalid. When reading
+  stored TIFF samples, exclude explicitly tagged alpha on gray+alpha and RGBA
+  pages from label comparisons. Unspecified extra samples must match the label.
 - **Mask label semantics**: the closed vocabulary a mask is read under. `TissueLabels`
   declares the background and tissue IDs; `AnnotationLabels` declares the complete
   name-to-IDs mapping, where a label may own several IDs and no ID is claimed twice. Every

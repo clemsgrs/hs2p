@@ -133,8 +133,8 @@ every level of the mask as 8-bit unsigned min-is-black samples is the alternativ
 A sparse TIFF level has at least one unwritten tile or strip (zero byte count).
 cuCIM's RGBA decoder can erase stored pixels in a window that overlaps one.
 
-- **Slides.** `auto` skips cuCIM for sparse grayscale and alpha levels even if the probe lands on a stored tile. RGB slide selection and batching are unchanged. Explicit cuCIM reads of an affected level raise an error even for windows containing only stored tiles.
-- **Masks.** Sparse gray+alpha and RGBA levels require `hs2p[tifffile]`. Applying alpha can change label IDs, so all stored channels must match. For otherwise display-safe masks with sparse single-channel levels, `auto` probes `tifffile` first and OpenSlide second.
+- **Slides.** `auto` skips cuCIM for sparse levels decoded as RGBA, including grayscale and planar RGB, even if the probe lands on a stored tile. The RGB fast path and batching are unchanged. Explicit cuCIM reads of an affected level raise an error even for windows containing only stored tiles.
+- **Masks.** Sparse grayscale and RGB levels with extra samples require `hs2p[tifffile]`. On gray+alpha and RGBA pages, hs2p ignores explicitly tagged alpha and requires all label channels to match. For otherwise display-safe sparse single-channel masks, `auto` probes `tifffile` first and OpenSlide second. Sparse planar RGB uses `hs2p[openslide]`.
 
 On a dense grayscale level, a cuCIM window cleared to transparent black signals a
 failed read. This stops selection for both slides and masks so another reader cannot

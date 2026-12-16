@@ -23,6 +23,7 @@ _TAG_BITS_PER_SAMPLE = 258
 _TAG_PHOTOMETRIC = 262
 _TAG_SAMPLES_PER_PIXEL = 277
 _TAG_STRIP_BYTE_COUNTS = 279
+_TAG_PLANAR_CONFIGURATION = 284
 _TAG_TILE_BYTE_COUNTS = 325
 _TAG_SUB_IFDS = 330
 _TAG_SAMPLE_FORMAT = 339
@@ -71,12 +72,16 @@ class TiffSampleFormat:
     photometric: int
     dimensions: tuple[int, int] = (0, 0)
     has_unwritten_segments: bool = False
+    planar_separate: bool = False
 
     @property
-    def has_sparse_alpha(self) -> bool:
-        # A display reader may apply or drop the extra sample. Even a replicated
-        # [1, 1, 1, 1] label can then become background.
-        return self.has_unwritten_segments and self.samples_per_pixel in (2, 4)
+    def has_sparse_extra_samples(self) -> bool:
+        # Display readers can apply alpha or discard other samples before the
+        # mask can check that all label channels agree.
+        return self.has_unwritten_segments and (
+            (self.photometric == PHOTOMETRIC_MINISBLACK and self.samples_per_pixel > 1)
+            or (self.photometric == PHOTOMETRIC_RGB and self.samples_per_pixel > 3)
+        )
 
     @property
     def is_lossless_for_display_readers(self) -> bool:
@@ -91,7 +96,7 @@ class TiffSampleFormat:
             all(bits == 8 for bits in self.bits_per_sample)
             and self.sample_format == SAMPLE_FORMAT_UNSIGNED
             and self.photometric in LOSSLESS_PHOTOMETRICS
-            and not self.has_sparse_alpha
+            and not self.has_sparse_extra_samples
         )
 
     def display_conversion(self) -> str:
@@ -104,8 +109,8 @@ class TiffSampleFormat:
             return "inverts"
         if self.photometric == PHOTOMETRIC_PALETTE:
             return "expands from palette indices to colors"
-        if self.has_sparse_alpha:
-            return "may change by applying or discarding alpha in a sparse mask"
+        if self.has_sparse_extra_samples:
+            return "may change by applying alpha or dropping extra samples in a sparse mask"
         return "converts to RGB"
 
     def describe(self) -> str:
@@ -124,9 +129,9 @@ def read_tiff_sample_formats(path: str | Path) -> tuple[TiffSampleFormat, ...] |
     """Return the sample format of every image directory in ``path``.
 
     Walks the main directory chain and each directory's SubIFDs, so every level of a
-    chained or SubIFD pyramid is included, in file order. For grayscale and alpha
-    layouts also check tile or strip byte counts without reading pixels. Returns
-    ``None`` for non-TIFFs and unparseable directories.
+    chained or SubIFD pyramid is included, in file order. Check tile or strip byte
+    counts without reading pixels. Returns ``None`` for non-TIFFs and unparseable
+    directories.
     """
     try:
         with open(path, "rb") as handle:
@@ -253,6 +258,7 @@ def _read_directory(
         _TAG_IMAGE_WIDTH,
         _TAG_IMAGE_LENGTH,
         _TAG_PHOTOMETRIC,
+        _TAG_PLANAR_CONFIGURATION,
         _TAG_SAMPLES_PER_PIXEL,
         _TAG_BITS_PER_SAMPLE,
         _TAG_SAMPLE_FORMAT,
@@ -283,10 +289,8 @@ def _read_directory(
         values[tag] = struct.unpack(layout.endian + item_format * value_count, payload)
 
     samples_per_pixel = values.get(_TAG_SAMPLES_PER_PIXEL, (1,))[0]
-    sparse = (
-        samples_per_pixel in (1, 2, 4)
-        and byte_counts is not None
-        and _has_zero_byte_count(handle=handle, layout=layout, entry=byte_counts)
+    sparse = byte_counts is not None and _has_zero_byte_count(
+        handle=handle, layout=layout, entry=byte_counts
     )
     sample = _sample_format(
         directory=directory, values=values, samples_per_pixel=samples_per_pixel, sparse=sparse
@@ -311,6 +315,7 @@ def _sample_format(
             values.get(_TAG_IMAGE_LENGTH, (0,))[0],
         ),
         has_unwritten_segments=sparse,
+        planar_separate=values.get(_TAG_PLANAR_CONFIGURATION, (1,))[0] == 2,
     )
 
 

@@ -57,28 +57,60 @@ def test_auto_preserves_stored_labels_beside_unwritten_tiles(sparse_mask):
             np.testing.assert_array_equal(labels, expected, err_msg=f"level {level}")
 
 
-def _write_sparse_alpha_mask(*, path, channels, alpha=1):
-    tissue = np.ones((64, 64, channels), np.uint8)
-    tissue[..., -1] = alpha
+def _write_sparse_samples(*, path, pixel, photometric, extrasamples=(), planar=False):
+    if planar:
+        shape = (len(pixel), 128, 128)
+        planes = [np.full((64, 64), value, np.uint8) for value in pixel]
+    else:
+        shape = (128, 128, len(pixel))
+        planes = [np.full((64, 64, len(pixel)), pixel, np.uint8)]
+    tiles = [tile for plane in planes for tile in (plane, None, plane, None)]
     tifffile.imwrite(
         path,
-        iter([tissue, None, tissue, None]),
-        shape=(128, 128, channels),
+        iter(tiles),
+        shape=shape,
         dtype=np.uint8,
         tile=(64, 64),
-        extrasamples=["unassalpha"],
-        photometric="minisblack" if channels == 2 else "rgb",
+        extrasamples=extrasamples,
+        photometric=photometric,
+        planarconfig="separate" if planar else "contig",
     )
     return path
 
 
-@pytest.mark.parametrize("channels", [1, 2, 4], ids=["gray", "gray-alpha", "rgba"])
-def test_tiling_keeps_the_tissue_half_of_a_sparse_mask(sparse_mask, tmp_path, channels):
+@pytest.mark.parametrize(
+    ("pixel", "photometric", "extrasamples", "planar", "backend"),
+    [
+        (None, "minisblack", (), False, "tifffile"),
+        ((1, 255), "minisblack", ("unassalpha",), False, "tifffile"),
+        ((1, 1, 1, 255), "rgb", ("assocalpha",), False, "tifffile"),
+        ((1, 1, 1, 1), "rgb", ("unassalpha",), False, "tifffile"),
+        ((1, 1, 1), "minisblack", ("unspecified", "unspecified"), False, "tifffile"),
+        ((1, 1, 1), "rgb", (), True, "openslide"),
+    ],
+    ids=[
+        "gray",
+        "opaque-gray-alpha",
+        "opaque-rgba",
+        "replicated-rgba",
+        "gray-extra",
+        "planar-rgb",
+    ],
+)
+def test_tiling_keeps_the_tissue_half_of_a_sparse_mask(
+    sparse_mask, tmp_path, pixel, photometric, extrasamples, planar, backend
+):
     from PIL import Image
 
-    if channels != 1:
-        sparse_mask = _write_sparse_alpha_mask(
-            path=tmp_path / "alpha.tif", channels=channels
+    if planar:
+        pytest.importorskip("openslide")
+    if pixel is not None:
+        sparse_mask = _write_sparse_samples(
+            path=tmp_path / "samples.tif",
+            pixel=pixel,
+            photometric=photometric,
+            extrasamples=extrasamples,
+            planar=planar,
         )
     slide_path = tmp_path / "slide.png"
     Image.new("RGB", (128, 128), color=(120, 120, 120)).save(slide_path)
@@ -104,7 +136,7 @@ def test_tiling_keeps_the_tissue_half_of_a_sparse_mask(sparse_mask, tmp_path, ch
     artifact = save_tiling_result(result, output_dir=tmp_path / "out")
     provenance = json.loads(artifact.coordinates_meta_path.read_text())["provenance"]
     assert provenance["requested_mask_backend"] == "auto"
-    assert provenance["mask_backend"] == "tifffile"
+    assert provenance["mask_backend"] == backend
     assert sorted(zip(result.x.tolist(), result.y.tolist())) == [
         (0, 0),
         (0, 32),
@@ -117,26 +149,62 @@ def test_tiling_keeps_the_tissue_half_of_a_sparse_mask(sparse_mask, tmp_path, ch
     ]
 
 
-def test_sparse_alpha_does_not_fall_back_to_a_display_reader(tmp_path, monkeypatch):
-    path = _write_sparse_alpha_mask(path=tmp_path / "alpha.tif", channels=4)
+@pytest.fixture
+def sparse_rgba(tmp_path):
+    return _write_sparse_samples(
+        path=tmp_path / "alpha.tif",
+        pixel=(1, 1, 1, 1),
+        photometric="rgb",
+        extrasamples=["unassalpha"],
+    )
+
+
+def test_sparse_alpha_does_not_fall_back_to_a_display_reader(sparse_rgba, monkeypatch):
     monkeypatch.setitem(sys.modules, "tifffile", None)
     with pytest.raises(RuntimeError, match=r"hs2p\[tifffile\]"):
-        Mask(path=path, labels=TissueLabels(background=0, tissue=1))
+        Mask(path=sparse_rgba, labels=TissueLabels(background=0, tissue=1))
 
 
 @pytest.mark.parametrize("backend", ["openslide", "pil"])
-def test_sparse_alpha_display_reader_cannot_rewrite_labels(tmp_path, backend):
-    path = _write_sparse_alpha_mask(path=tmp_path / "alpha.tif", channels=4)
+def test_sparse_alpha_display_reader_cannot_rewrite_labels(sparse_rgba, backend):
     with pytest.raises(ValueError, match=rf"{backend} backend .*alpha"):
-        Mask(path=path, labels=TissueLabels(background=0, tissue=1), backend=backend)
+        Mask(
+            path=sparse_rgba,
+            labels=TissueLabels(background=0, tissue=1),
+            backend=backend,
+        )
 
 
-def test_sparse_alpha_must_replicate_the_label_channel(tmp_path):
-    path = _write_sparse_alpha_mask(path=tmp_path / "alpha.tif", channels=2, alpha=255)
+@pytest.mark.parametrize(
+    ("pixel", "photometric", "extrasamples"),
+    [
+        ((1, 255), "minisblack", ["unspecified"]),
+        ((1, 1, 1, 255), "rgb", ["unspecified"]),
+        ((1, 0, 1, 255), "rgb", ["unassalpha"]),
+        ((1, 0, 1), "minisblack", ["unspecified", "unspecified"]),
+    ],
+)
+def test_sparse_mask_rejects_differing_label_samples(
+    tmp_path, pixel, photometric, extrasamples
+):
+    path = _write_sparse_samples(
+        path=tmp_path / "samples.tif",
+        pixel=pixel,
+        photometric=photometric,
+        extrasamples=extrasamples,
+    )
     with Mask(path=path, labels=TissueLabels(background=0, tissue=1)) as mask:
         aligned = mask.align_to(reference_spacing_um=1, reference_dimensions=(128, 128))
         with pytest.raises(ValueError, match="channels differ"):
             aligned.read_full(target_spacing_um=1, target_dimensions=(128, 128))
+
+
+def test_sparse_contiguous_rgb_keeps_cucim(tmp_path):
+    pytest.importorskip("cucim")
+    path = _write_sparse_samples(
+        path=tmp_path / "rgb.tif", pixel=(1, 1, 1), photometric="rgb"
+    )
+    assert resolve_mask_backend("auto", mask_path=path).backend == "cucim"
 
 
 def test_auto_detects_unwritten_tiles_only_in_a_reduced_subifd(tmp_path):
@@ -193,19 +261,26 @@ def test_sparse_mask_requires_a_safe_reader(sparse_mask, monkeypatch):
         resolve_mask_backend("auto", mask_path=sparse_mask)
 
 
+@pytest.mark.parametrize("planar", [False, True], ids=["gray", "planar-rgb"])
 def test_explicit_cucim_does_not_clear_stored_labels_beside_unwritten_tiles(
-    sparse_mask,
+    sparse_mask, planar
 ):
     pytest.importorskip("cucim")
+    level = 1
+    if planar:
+        _write_sparse_samples(
+            path=sparse_mask, pixel=(1, 1, 1), photometric="rgb", planar=True
+        )
+        level = 0
     with open_slide(sparse_mask, "cucim", require_spacing=False) as reader:
         # A future cuCIM may decode the sparse window correctly.
         try:
-            labels = reader.read_level(1)
+            labels = reader.read_level(level)
         except RuntimeError as error:
             assert "sparse-mask.tif" in str(error)
-            assert "level=1" in str(error)
+            assert f"level={level}" in str(error)
         else:
-            np.testing.assert_array_equal(labels[0, [0, 32], 0], [1, 0])
+            np.testing.assert_array_equal(labels[0, [0, -1], 0], [1, 0])
 
 
 @pytest.mark.parametrize("backend", ["cucim", "auto"])

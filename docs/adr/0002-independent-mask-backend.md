@@ -24,10 +24,11 @@ resolved only from the slide path and the mask backend only from the source-mask
 roles are independent, and neither role's backend resolution influences the
 other. For `.png`, `.jpg`, and `.jpeg` suffixes `auto` selects only PIL. Other
 inputs normally probe cuCIM, VIPS, OpenSlide, then ASAP at every level.
-Sparse grayscale and alpha slides skip cuCIM's unreliable RGBA decoder.
-Masks that risk display conversion, including sparse gray+alpha and RGBA masks,
-require tifffile. Otherwise a sparse single-channel mask probes tifffile and
-then OpenSlide. See the [backend rules](../cli.md#backends).
+Sparse slide levels that cuCIM decodes as RGBA disqualify that reader.
+Masks that risk display conversion, including sparse grayscale and RGB masks
+with extra samples, require tifffile. Otherwise a sparse single-channel mask
+probes tifffile and then OpenSlide. Sparse planar RGB uses OpenSlide because
+the tifffile backend requires contiguous samples. See the [backend rules](../cli.md#backends).
 Selection never inspects decoded label semantics or retries after selection. A
 selected decoder is authoritative for that read (ADR 0001 still holds). A
 native-backend slide probe receives the user's level-0 spacing override so it
