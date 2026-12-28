@@ -529,14 +529,17 @@ class TestExtractTilesToTar:
             assert img.size == (224, 224)
 
     def _export_resized(self, output_dir: Path, *, num_workers: int, num_tiles: int = 12):
-        """Export distinct noisy tiles read at 96 px and resized to 32 px."""
+        """Export distinct noisy tiles read at 96 px and resized to 32 px.
+
+        The mock reader is kept on ``self.reader`` so a test can check it was closed.
+        """
         result = _make_tiling_result(num_tiles=num_tiles, tile_size=32)
         result = replace(result, tiles=replace(result.tiles, read_tile_size_px=96))
         rng = np.random.default_rng(0)
-        reader = _make_mock_reader(
+        self.reader = _make_mock_reader(
             *(rng.integers(0, 256, (96, 96, 3), dtype=np.uint8) for _ in range(num_tiles))
         )
-        with patch("hs2p.wsi.streaming.stream.open_slide", return_value=reader):
+        with patch("hs2p.wsi.streaming.stream.open_slide", return_value=self.reader):
             tar_path, _ = extract_tiles_to_tar(
                 result, output_dir=output_dir, num_workers=num_workers
             )
@@ -569,7 +572,7 @@ class TestExtractTilesToTar:
             assert len(tf.getmembers()) == 4
 
     @pytest.mark.parametrize("num_workers", [1, 4])
-    def test_failed_resize_raises_and_leaves_no_files(
+    def test_failed_resize_closes_the_reader_and_leaves_no_files(
         self, tmp_path: Path, monkeypatch, num_workers
     ):
         def _fail(self, *args, **kwargs):
@@ -580,6 +583,7 @@ class TestExtractTilesToTar:
         with pytest.raises(RuntimeError, match="resize failed"):
             self._export_resized(tmp_path, num_workers=num_workers)
 
+        self.reader.__exit__.assert_called_once()
         assert not [path for path in tmp_path.rglob("*") if path.is_file()]
 
     def test_custom_tiles_dir(self, tmp_path: Path):

@@ -291,8 +291,8 @@ def extract_tiles_to_tar(
                 num_workers=int(num_workers),
                 phase_recorder=phase_recorder,
             )
-            # Closing stops the encoding threads before an error unwinds past the archive.
-            with closing(encoded_tiles):
+            # On an error, stop the encoding threads first, then close the slide they read from.
+            with closing(tile_records), closing(encoded_tiles):
                 for record, jpeg_bytes in encoded_tiles:
                     tile_index = int(result.tile_index[record.tile_index])
                     write_start = time.perf_counter()
