@@ -62,7 +62,7 @@ def main() -> None:
         output_dir = Path(temp_dir)
         with patch(
             "hs2p.tiling.tar.iter_tile_records_from_result",
-            return_value=iter([record]),
+            return_value=(tile_record for tile_record in [record]),
         ):
             tar_path, output_result = extract_tiles_to_tar(result, output_dir)
 

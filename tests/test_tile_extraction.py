@@ -3,6 +3,7 @@
 import csv
 import io
 import tarfile
+import threading
 import types
 import sys
 from dataclasses import replace
@@ -526,6 +527,64 @@ class TestExtractTilesToTar:
             data = tf.extractfile(tf.getmembers()[0]).read()
             img = Image.open(io.BytesIO(data))
             assert img.size == (224, 224)
+
+    def _export_resized(self, output_dir: Path, *, num_workers: int, num_tiles: int = 12):
+        """Export distinct noisy tiles read at 96 px and resized to 32 px.
+
+        The mock reader is kept on ``self.reader`` so a test can check it was closed.
+        """
+        result = _make_tiling_result(num_tiles=num_tiles, tile_size=32)
+        result = replace(result, tiles=replace(result.tiles, read_tile_size_px=96))
+        rng = np.random.default_rng(0)
+        self.reader = _make_mock_reader(
+            *(rng.integers(0, 256, (96, 96, 3), dtype=np.uint8) for _ in range(num_tiles))
+        )
+        with patch("hs2p.wsi.streaming.stream.open_slide", return_value=self.reader):
+            tar_path, _ = extract_tiles_to_tar(
+                result, output_dir=output_dir, num_workers=num_workers
+            )
+        return tar_path
+
+    def test_worker_count_does_not_change_the_archive(self, tmp_path: Path):
+        serial = self._export_resized(tmp_path / "serial", num_workers=1)
+        threaded = self._export_resized(tmp_path / "threaded", num_workers=4)
+
+        assert threaded.read_bytes() == serial.read_bytes()
+        manifest = "slide-1.tiles.manifest.csv"
+        assert (threaded.parent / manifest).read_text() == (
+            serial.parent / manifest
+        ).read_text()
+
+    def test_resizes_tiles_concurrently(self, tmp_path: Path, monkeypatch):
+        # Each resize waits for a second one: a serial export would break the barrier.
+        barrier = threading.Barrier(2, timeout=10)
+        resize = Image.Image.resize
+
+        def _resize_in_pairs(self, *args, **kwargs):
+            barrier.wait()
+            return resize(self, *args, **kwargs)
+
+        monkeypatch.setattr(Image.Image, "resize", _resize_in_pairs)
+
+        tar_path = self._export_resized(tmp_path, num_workers=2, num_tiles=4)
+
+        with tarfile.open(tar_path, "r") as tf:
+            assert len(tf.getmembers()) == 4
+
+    @pytest.mark.parametrize("num_workers", [1, 4])
+    def test_failed_resize_closes_the_reader_and_leaves_no_files(
+        self, tmp_path: Path, monkeypatch, num_workers
+    ):
+        def _fail(self, *args, **kwargs):
+            raise RuntimeError("resize failed")
+
+        monkeypatch.setattr(Image.Image, "resize", _fail)
+
+        with pytest.raises(RuntimeError, match="resize failed"):
+            self._export_resized(tmp_path, num_workers=num_workers)
+
+        self.reader.__exit__.assert_called_once()
+        assert not [path for path in tmp_path.rglob("*") if path.is_file()]
 
     def test_custom_tiles_dir(self, tmp_path: Path):
         result = _make_tiling_result(num_tiles=1)

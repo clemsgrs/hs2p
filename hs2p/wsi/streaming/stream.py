@@ -1,4 +1,4 @@
-from collections.abc import Iterator, Sequence
+from collections.abc import Generator, Iterator, Sequence
 from typing import Any
 
 import numpy as np
@@ -55,7 +55,8 @@ def iter_tile_records_from_result(
     num_workers: int = 1,
     gpu_decode: bool = False,
     supertile_sizes: Sequence[int] | None = None,
-) -> Iterator[PlannedTileView]:
+) -> Generator[PlannedTileView, None, None]:
+    """Stream the tiles of ``result``. Close the generator to close its slide early."""
     if str(result.backend) == "cucim":
         yield from _iter_cucim_tile_records_from_result(
             result=result,
