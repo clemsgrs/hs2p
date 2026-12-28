@@ -6,9 +6,13 @@ import io
 import tarfile
 import tempfile
 import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Iterator, Sequence
 
 import numpy as np
 from PIL import Image
@@ -24,6 +28,7 @@ from hs2p.fileops import (
 )
 from hs2p.wsi import iter_tile_records_from_result, open_reader_for_result
 from hs2p.wsi.reader import BatchRegionReader
+from hs2p.wsi.streaming.regions import PlannedTileView
 
 
 def _load_jpeg_backend(jpeg_backend: str) -> Any | None:
@@ -117,6 +122,97 @@ def _apply_qc_filtering_to_result(
     )
 
 
+def _encode_tile(
+    tile_arr: np.ndarray,
+    *,
+    target_size_px: int | None,
+    jpeg_quality: int,
+    turbojpeg: Any | None,
+    jpeg_encoder: Any | None,
+) -> bytes:
+    """Resize one tile to ``target_size_px`` (``None`` keeps its size) and encode it."""
+    # Tiles cropped from a grouped read are strided views, which Pillow serialises pixel by
+    # pixel while holding the GIL. One contiguous copy is far cheaper and lets threads run.
+    tile_arr = np.ascontiguousarray(tile_arr[:, :, :3])
+    if target_size_px is not None:
+        img = Image.fromarray(tile_arr).convert("RGB")
+        img = img.resize(
+            (target_size_px, target_size_px),
+            resample=Image.Resampling.BILINEAR,
+        )
+        tile_arr = np.asarray(img)
+
+    if turbojpeg is not None:
+        assert jpeg_encoder is not None
+        return jpeg_encoder.encode(
+            tile_arr,
+            quality=jpeg_quality,
+            pixel_format=turbojpeg.TJPF_RGB,
+            jpeg_subsample=turbojpeg.TJSAMP_420,
+        )
+    buf = io.BytesIO()
+    Image.fromarray(tile_arr).convert("RGB").save(
+        buf, format="JPEG", quality=jpeg_quality
+    )
+    return buf.getvalue()
+
+
+def _iter_encoded_tiles(
+    tile_records: Iterator[PlannedTileView],
+    *,
+    encode: Callable[[np.ndarray], bytes],
+    num_workers: int,
+    phase_recorder: Any | None,
+) -> Iterator[tuple[PlannedTileView, bytes]]:
+    """Yield each tile with its JPEG bytes, in read order.
+
+    With several workers, tiles are resized and encoded on threads (Pillow and TurboJPEG
+    release the GIL) while the caller's thread reads ahead. At most two tiles per worker
+    are in flight, which bounds memory. Phases record the time the caller's thread spends
+    on each, so read, encode and write never overlap and sum to at most the wall time.
+    """
+
+    def _read_next() -> PlannedTileView | None:
+        start = time.perf_counter()
+        record = next(tile_records, None)
+        if record is not None and phase_recorder is not None:
+            phase_recorder.record("read", time.perf_counter() - start, tile_count=1)
+        return record
+
+    def _timed(get_bytes: Callable[[], bytes]) -> bytes:
+        start = time.perf_counter()
+        jpeg_bytes = get_bytes()
+        if phase_recorder is not None:
+            phase_recorder.record(
+                "encode",
+                time.perf_counter() - start,
+                tile_count=1,
+                jpeg_bytes=len(jpeg_bytes),
+            )
+        return jpeg_bytes
+
+    if num_workers <= 1:
+        while (record := _read_next()) is not None:
+            tile_arr = record.tile_arr
+            yield record, _timed(lambda: encode(tile_arr))
+        return
+
+    pending: deque = deque()
+    with ThreadPoolExecutor(max_workers=num_workers) as executor:
+        try:
+            while (record := _read_next()) is not None:
+                pending.append((record, executor.submit(encode, record.tile_arr)))
+                if len(pending) >= 2 * num_workers:
+                    done, future = pending.popleft()
+                    yield done, _timed(future.result)
+            while pending:
+                done, future = pending.popleft()
+                yield done, _timed(future.result)
+        finally:
+            for _, future in pending:
+                future.cancel()
+
+
 def extract_tiles_to_tar(
     result: TilingResult,
     output_dir: Path,
@@ -182,64 +278,35 @@ def extract_tiles_to_tar(
                 gpu_decode=gpu_decode,
                 supertile_sizes=supertile_sizes,
             )
-            while True:
-                read_start = time.perf_counter()
-                try:
-                    record = next(tile_records)
-                except StopIteration:
-                    break
-                read_duration = time.perf_counter() - read_start
-                if phase_recorder is not None:
-                    phase_recorder.record("read", read_duration, tile_count=1)
-                tile_arr = record.tile_arr
-                if tile_arr.shape[2] > 3:
-                    tile_arr = tile_arr[:, :, :3]
+            resizes = result.read_tile_size_px != result.requested_tile_size_px
+            encoded_tiles = _iter_encoded_tiles(
+                tile_records,
+                encode=partial(
+                    _encode_tile,
+                    target_size_px=result.requested_tile_size_px if resizes else None,
+                    jpeg_quality=jpeg_quality,
+                    turbojpeg=turbojpeg,
+                    jpeg_encoder=_jpeg_encoder,
+                ),
+                num_workers=int(num_workers),
+                phase_recorder=phase_recorder,
+            )
+            # Closing stops the encoding threads before an error unwinds past the archive.
+            with closing(encoded_tiles):
+                for record, jpeg_bytes in encoded_tiles:
+                    tile_index = int(result.tile_index[record.tile_index])
+                    write_start = time.perf_counter()
+                    info = tarfile.TarInfo(name=_format_tar_member_name(tile_index))
+                    info.size = len(jpeg_bytes)
+                    tf.addfile(info, io.BytesIO(jpeg_bytes))
+                    write_duration = time.perf_counter() - write_start
+                    if phase_recorder is not None:
+                        phase_recorder.record("write", write_duration, tile_count=1)
 
-                encode_start = time.perf_counter()
-                if result.read_tile_size_px != result.requested_tile_size_px:
-                    img = Image.fromarray(tile_arr).convert("RGB")
-                    img = img.resize(
-                        (result.requested_tile_size_px, result.requested_tile_size_px),
-                        resample=Image.Resampling.BILINEAR,
+                    manifest_writer.writerow(
+                        {"tile_index": tile_index, "x": int(record.x), "y": int(record.y)}
                     )
-                    tile_arr = np.asarray(img)
-
-                if turbojpeg is not None:
-                    assert _jpeg_encoder is not None
-                    jpeg_bytes = _jpeg_encoder.encode(
-                        tile_arr,
-                        quality=jpeg_quality,
-                        pixel_format=turbojpeg.TJPF_RGB,
-                        jpeg_subsample=turbojpeg.TJSAMP_420,
-                    )
-                else:
-                    img = Image.fromarray(tile_arr).convert("RGB")
-                    buf = io.BytesIO()
-                    img.save(buf, format="JPEG", quality=jpeg_quality)
-                    jpeg_bytes = buf.getvalue()
-                buf = io.BytesIO(jpeg_bytes)
-                encode_duration = time.perf_counter() - encode_start
-                if phase_recorder is not None:
-                    phase_recorder.record(
-                        "encode",
-                        encode_duration,
-                        tile_count=1,
-                        jpeg_bytes=len(jpeg_bytes),
-                    )
-
-                tile_index = int(result.tile_index[record.tile_index])
-                write_start = time.perf_counter()
-                info = tarfile.TarInfo(name=_format_tar_member_name(tile_index))
-                info.size = len(jpeg_bytes)
-                tf.addfile(info, buf)
-                write_duration = time.perf_counter() - write_start
-                if phase_recorder is not None:
-                    phase_recorder.record("write", write_duration, tile_count=1)
-
-                manifest_writer.writerow(
-                    {"tile_index": tile_index, "x": int(record.x), "y": int(record.y)}
-                )
-                kept_indices.append(record.tile_index)
+                    kept_indices.append(record.tile_index)
 
         promote_temp_file(temp_path=temp_tar_path, target_path=tar_path)
         temp_tar_path = None

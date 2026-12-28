@@ -89,7 +89,9 @@ coordinate selection, and read planning. Its WSD modes use wholeslidedata, so th
 compare read strategies rather than measuring every production reader path.
 The store runner times the production `extract_tiles_to_tar` call, including
 planning, reading, JPEG encoding and TAR writing, and reports read/encode/write
-phase timings. It writes a temporary TAR per repetition and removes it afterward;
+phase timings. Tiles are resized and encoded on `num_workers` threads; the encode
+phase is the time the export waits for them. It writes a temporary TAR per
+repetition and removes it afterward;
 its output directory therefore determines the measured filesystem. Progress and
 phase instrumentation are included. Warmups exercise filesystem/decoder caches;
 these commands do not measure cold-cache storage performance.
